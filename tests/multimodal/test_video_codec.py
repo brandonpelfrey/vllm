@@ -220,3 +220,30 @@ def test_nvdec_stats_score_like_exported_vectors():
     )
     assert scores.shape == (2, rows, cols) and no_motion == 0
     assert scores[1, 1, 1] > scores[1, 2, 2]  # the moving macroblock
+
+
+def test_macroblock_unit_stats_equals_block_path():
+    """The macroblock-grid scorer equals `unit_stats` of the block rows."""
+    from vllm.multimodal.video_codec.motion import (
+        MacroblockStats,
+        macroblock_unit_stats,
+        nvdec_block_array,
+        unit_stats,
+    )
+
+    rng = np.random.default_rng(0)
+    for width, height, bi in ((80, 48, False), (100, 60, True), (1920, 1080, True)):
+        n = ((width + 15) // 16) * ((height + 15) // 16)  # NVDEC's grid
+        stats = {
+            "cu_type": rng.integers(0, 3, n),
+            "mv0_x": rng.integers(-40, 40, n) * rng.integers(0, 2, n),
+            "mv0_y": rng.integers(-40, 40, n),
+            "mv1_x": rng.integers(-9, 9, n) * rng.integers(0, 2, n) if bi else [],
+            "mv1_y": rng.integers(-9, 9, n) * rng.integers(0, 2, n) if bi else [],
+        }
+        a = unit_stats(nvdec_block_array(stats, width), height, width, 16, 16)
+        b = macroblock_unit_stats(
+            MacroblockStats.from_parsed(stats), height, width, 16, 16
+        )
+        assert a is not None and b is not None
+        np.testing.assert_allclose(a, b, rtol=1e-12, atol=1e-9)

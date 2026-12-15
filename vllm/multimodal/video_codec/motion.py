@@ -36,6 +36,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from functools import lru_cache
 from typing import Any
 
 import numpy as np
@@ -239,6 +240,84 @@ def nvdec_block_array(
     if not parts:
         return None
     return np.concatenate(parts).astype(np.int32)
+
+
+@dataclass(frozen=True)
+class MacroblockStats:
+    """One frame's NVDEC macroblock statistics in raster order: `cu_type` (0
+    for intra) and the list-0 / list-1 vectors in quarter pixels (`mv1_*`
+    zero where a macroblock has no list-1 vector)."""
+
+    cu_type: npt.NDArray[np.integer]
+    mv0_x: npt.NDArray[np.integer]
+    mv0_y: npt.NDArray[np.integer]
+    mv1_x: npt.NDArray[np.integer]
+    mv1_y: npt.NDArray[np.integer]
+
+    @classmethod
+    def from_parsed(cls, stats: dict[str, Any]) -> MacroblockStats:
+        """From PyNvVideoCodec's `DecodedFrame.ParseDecodeStats()`."""
+        cu_type = np.asarray(stats["cu_type"], dtype=np.int32)
+        n = cu_type.size
+
+        def field(name: str) -> npt.NDArray[np.int32]:
+            v = stats.get(name, ())
+            if len(v) != n:
+                return np.zeros(n, np.int32)
+            return np.asarray(v, dtype=np.int32)
+
+        return cls(
+            cu_type, field("mv0_x"), field("mv0_y"), field("mv1_x"), field("mv1_y")
+        )
+
+
+@lru_cache(maxsize=32)
+def _macroblock_units(
+    n: int, width: int, height: int, gh: int, gw: int
+) -> npt.NDArray[np.int64] | None:
+    """Unit of every macroblock (by its centre, as `unit_stats` assigns
+    blocks), or None when `n` macroblocks do not tile a `width` picture."""
+    cols = (width + NVDEC_MB - 1) // NVDEC_MB
+    if n == 0 or n % cols:
+        return None
+    rows, columns = np.divmod(np.arange(n), cols)
+    cx = np.clip(columns * NVDEC_MB + NVDEC_MB // 2, 0, width - 1)
+    cy = np.clip(rows * NVDEC_MB + NVDEC_MB // 2, 0, height - 1)
+    return np.minimum(cy * gh // height, gh - 1) * gw + np.minimum(
+        cx * gw // width, gw - 1
+    )
+
+
+def macroblock_unit_stats(
+    mb: MacroblockStats, height: int, width: int, gh: int, gw: int
+) -> npt.NDArray[np.float64] | None:
+    """`unit_stats` of a frame's NVDEC macroblock statistics, computed on the
+    macroblock grid; equal to `unit_stats(nvdec_block_array(...))`."""
+    units = _macroblock_units(mb.cu_type.size, width, height, gh, gw)
+    if units is None:
+        return None
+    inter = mb.cu_type != 0
+    if not inter.any():
+        return None
+    area = float(NVDEC_MB * NVDEC_MB)
+    m0 = np.hypot(mb.mv0_x, mb.mv0_y) * inter
+    has1 = inter & ((mb.mv1_x != 0) | (mb.mv1_y != 0))
+    m1 = np.hypot(mb.mv1_x, mb.mv1_y) * has1
+    n = gh * gw
+
+    def per_unit(values: npt.NDArray) -> npt.NDArray[np.float64]:
+        return np.bincount(units, weights=values * area, minlength=n)
+
+    covered = per_unit(inter.astype(np.float64))
+    return np.stack(
+        [
+            per_unit(inter + has1.astype(np.float64)),
+            np.zeros(n),  # 16 x 16 blocks: no block-size term
+            per_unit(m0 + m1),
+            per_unit((inter & (m0 == 0)).astype(np.float64)),
+            covered,
+        ]
+    )
 
 
 def unit_stats(

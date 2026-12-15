@@ -20,11 +20,11 @@ from vllm.multimodal.video_codec.motion import (
     MOTION_REQUESTED,
     NVDEC_MV_CODECS,
     CodecMotion,
+    MacroblockStats,
     frame_number_scan,
-    nvdec_block_array,
+    macroblock_unit_stats,
     sample_windows,
     scores_from_stats,
-    unit_stats,
 )
 from vllm.utils.mem_constants import MiB_bytes
 
@@ -220,6 +220,54 @@ def _pynvvideocodec_exception_types(nvc) -> tuple[type[Exception], ...]:
         and isinstance((exception_type := getattr(nvc, name)), type)
         and issubclass(exception_type, Exception)
     )
+
+
+# Raw decode-statistics buffer of PyNvVideoCodec 3.0: a 32-byte header (codec,
+# macroblock count, payload bytes as little-endian uint32) and 12 bytes per
+# macroblock. Checked against `ParseDecodeStats` on the first frame of every
+# video; `ParseDecodeStats` (about 3x slower) is used when it does not match.
+_RAW_STATS_HEADER = 32
+_RAW_STATS_DTYPE = np.dtype(
+    [
+        ("qp", "u1"),
+        ("type", "u1"),
+        ("pad", "<u2"),
+        ("mv0_x", "<i2"),
+        ("mv0_y", "<i2"),
+        ("mv1_x", "<i2"),
+        ("mv1_y", "<i2"),
+    ]
+)
+
+
+def _raw_macroblock_stats(frame) -> MacroblockStats | None:
+    raw = np.frombuffer(bytes(frame.getRawDecodeStats()), np.uint8)
+    if raw.size < _RAW_STATS_HEADER:
+        return None
+    _, n, nbytes = raw[:12].view("<u4").tolist()
+    if nbytes != n * _RAW_STATS_DTYPE.itemsize or raw.size < _RAW_STATS_HEADER + nbytes:
+        return None
+    rec = raw[_RAW_STATS_HEADER : _RAW_STATS_HEADER + nbytes].view(_RAW_STATS_DTYPE)
+    return MacroblockStats(
+        (rec["type"] >> 1) & 3, rec["mv0_x"], rec["mv0_y"], rec["mv1_x"], rec["mv1_y"]
+    )
+
+
+def _macroblock_stats(frame, use_raw: bool | None) -> tuple[MacroblockStats, bool]:
+    """A decoded frame's macroblock statistics, and whether the raw buffer
+    can be used for the next frames (`use_raw` None: check it on this one)."""
+    if use_raw:
+        mb = _raw_macroblock_stats(frame)
+        if mb is not None:
+            return mb, True
+    parsed = MacroblockStats.from_parsed(frame.ParseDecodeStats())
+    if use_raw is None:
+        raw = _raw_macroblock_stats(frame)
+        use_raw = raw is not None and all(
+            np.array_equal(getattr(raw, k), getattr(parsed, k))
+            for k in ("cu_type", "mv0_x", "mv0_y", "mv1_x", "mv1_y")
+        )
+    return parsed, bool(use_raw)
 
 
 def _pynvvc_frames_to_nhwc(frames):
@@ -704,6 +752,7 @@ class PyNvVideoCodecVideoBackendMixin:
             rows.setdefault(i, []).append(k)
         stats: dict[int, npt.NDArray[np.float64] | None] = {}
         decoded: set[int] = set()
+        use_raw: bool | None = None
 
         with cls._borrow_decoder_slot() as decoder_slot:
             stream = decoder_slot.stream
@@ -734,12 +783,8 @@ class PyNvVideoCodecVideoBackendMixin:
                     # This decoder runs on the default stream (see `_construct`).
                     torch.cuda.default_stream(stream.device).synchronize()
                     for j, frame in zip(chunk, frames):
-                        stats[j] = unit_stats(
-                            nvdec_block_array(frame.ParseDecodeStats(), width),
-                            height,
-                            width,
-                            *GRID,
-                        )
+                        mb, use_raw = _macroblock_stats(frame, use_raw)
+                        stats[j] = macroblock_unit_stats(mb, height, width, *GRID)
                         decoded.add(j)
                     keep = [p for p, j in enumerate(chunk[: len(frames)]) if j in rows]
                     if keep:
