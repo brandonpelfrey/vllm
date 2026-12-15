@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import contextlib
 import io
 import threading
+import time
 import warnings
 from contextlib import contextmanager, suppress
 from functools import lru_cache
@@ -12,6 +14,18 @@ import numpy as np
 import numpy.typing as npt
 
 from vllm.logger import init_logger
+from vllm.multimodal.video_codec.motion import (
+    DECODED_MOTION,
+    GRID,
+    MOTION_REQUESTED,
+    NVDEC_MV_CODECS,
+    CodecMotion,
+    frame_number_scan,
+    nvdec_block_array,
+    sample_windows,
+    scores_from_stats,
+    unit_stats,
+)
 from vllm.utils.mem_constants import MiB_bytes
 
 from .base import (
@@ -66,6 +80,7 @@ class PyNvVideoCodecSourceMetadata(NamedTuple):
     width: int
     height: int
     key_frame_indices: tuple[int, ...] = ()
+    codec: str = ""
 
 
 # Per-decoder baseline reserved for persistent PyNvVideoCodec surfaces.
@@ -233,6 +248,7 @@ class PyNvVideoCodecDecoderSlot:
         self.source: bytes | None = None
         self.max_width = 0
         self.max_height = 0
+        self.decode_stats = False
 
     def invalidate(self) -> None:
         decoder = self.decoder
@@ -240,6 +256,7 @@ class PyNvVideoCodecDecoderSlot:
         self.source = None
         self.max_width = 0
         self.max_height = 0
+        self.decode_stats = False
         if decoder is not None:
             with suppress(Exception):
                 decoder.stop()
@@ -268,22 +285,30 @@ class PyNvVideoCodecDecoderSlot:
         device_index: int,
         max_width: int,
         max_height: int,
+        decode_stats: bool = False,
     ) -> None:
+        # PyNvVideoCodec 3.0 attaches stale or neighbouring frames' decode
+        # statistics to frames decoded on a non-default CUDA stream; a decoder
+        # that returns statistics decodes on the default stream.
+        cuda_stream = 0 if decode_stats else self.stream.cuda_stream
+        kwargs = {"enableDecodeStats": True} if decode_stats else {}
         decoder = nvc.SimpleDecoder(
             source,
             output_color_type=nvc.OutputColorType.RGB,
             use_device_memory=True,
             need_scanned_stream_metadata=True,
             gpu_id=device_index,
-            cuda_stream=self.stream.cuda_stream,
+            cuda_stream=cuda_stream,
             decoder_cache_size=PYNVVIDEOCODEC_DECODER_CACHE_SIZE,
             max_width=max_width,
             max_height=max_height,
+            **kwargs,
         )
         self.decoder = decoder
         self.source = source
         self.max_width = max_width
         self.max_height = max_height
+        self.decode_stats = decode_stats
 
     def get_decoder(
         self,
@@ -292,13 +317,23 @@ class PyNvVideoCodecDecoderSlot:
         device_index: int,
         max_width: int,
         max_height: int,
+        decode_stats: bool = False,
     ):
+        """The slot's decoder pointed at `source`. With `decode_stats`, the
+        decoder also returns NVDEC decode statistics (motion vectors) with
+        every frame; a decoder built without them is replaced."""
+        if self.decoder is not None and self.decode_stats != decode_stats:
+            self.reset()
         if self.decoder is None:
-            self._construct(source, nvc, device_index, max_width, max_height)
+            self._construct(
+                source, nvc, device_index, max_width, max_height, decode_stats
+            )
         elif self.source != source:
             if max_width > self.max_width or max_height > self.max_height:
                 self.reset()
-                self._construct(source, nvc, device_index, max_width, max_height)
+                self._construct(
+                    source, nvc, device_index, max_width, max_height, decode_stats
+                )
             else:
                 try:
                     self.decoder.reconfigure_decoder(source)
@@ -306,7 +341,9 @@ class PyNvVideoCodecDecoderSlot:
                 except Exception:
                     # reconfigure unsupported/unsafe for this source -> rebuild.
                     self.reset()
-                    self._construct(source, nvc, device_index, max_width, max_height)
+                    self._construct(
+                        source, nvc, device_index, max_width, max_height, decode_stats
+                    )
         return self.decoder
 
 
@@ -485,6 +522,7 @@ class PyNvVideoCodecVideoBackendMixin:
         max_height: int,
         *,
         include_keyframes: bool = False,
+        decode_stats: bool = False,
     ) -> PyNvVideoCodecSourceMetadata:
         with cls._borrow_decoder_slot() as decoder_slot:
             with cls._torch_stream_context(decoder_slot.stream):
@@ -494,8 +532,10 @@ class PyNvVideoCodecVideoBackendMixin:
                     device_index=cls._DEVICE_INDEX,
                     max_width=max_width,
                     max_height=max_height,
+                    decode_stats=decode_stats,
                 )
                 key_frame_indices: tuple[int, ...] = ()
+                codec = ""
                 try:
                     metadata = decoder.get_stream_metadata()
                     total_frames_num = len(decoder)
@@ -507,6 +547,9 @@ class PyNvVideoCodecVideoBackendMixin:
                             for index in cls._metadata_value(
                                 scanned, "key_frame_indices", default=()
                             )
+                        )
+                        codec = str(
+                            cls._metadata_value(scanned, "codec_name", default="")
                         )
                 finally:
                     del decoder
@@ -535,6 +578,7 @@ class PyNvVideoCodecVideoBackendMixin:
                 width=width,
                 height=height,
                 key_frame_indices=key_frame_indices,
+                codec=codec,
             )
 
     @classmethod
@@ -629,6 +673,144 @@ class PyNvVideoCodecVideoBackendMixin:
                 return host_frames[:decoded_count].numpy()
 
     @classmethod
+    def _decode_with_motion(
+        cls,
+        data: bytes,
+        frame_idx: list[int],
+        nvc,
+        max_width: int,
+        max_height: int,
+        gpu_source: PyNvVideoCodecSourceMetadata,
+    ) -> tuple[npt.NDArray, CodecMotion]:
+        """Decode the sampled frames and read their motion from the same
+        decode: NVDEC returns each frame's macroblock vectors with its pixels
+        (decode statistics). A sampled frame is scored from its own vectors and
+        those of the frames just before it (`sample_windows`); NVDEC decodes
+        those frames anyway as references, and only the sampled frames are
+        copied to the host."""
+        import torch
+
+        t0 = time.perf_counter()
+        total = gpu_source.source.total_frames_num
+        width, height = gpu_source.width, gpu_source.height
+        scan = frame_number_scan(
+            gpu_source.codec, width, height, total, gpu_source.key_frame_indices
+        )
+        idx = [min(max(int(i), 0), total - 1) for i in frame_idx]
+        windows = sample_windows(idx, scan)
+        need = sorted({j for w in windows for j in w.frames} | set(idx))
+        rows: dict[int, list[int]] = {}
+        for k, i in enumerate(idx):
+            rows.setdefault(i, []).append(k)
+        stats: dict[int, npt.NDArray[np.float64] | None] = {}
+        decoded: set[int] = set()
+
+        with cls._borrow_decoder_slot() as decoder_slot:
+            stream = decoder_slot.stream
+            with cls._torch_stream_context(stream):
+                decoder = decoder_slot.get_decoder(
+                    data,
+                    nvc,
+                    device_index=cls._DEVICE_INDEX,
+                    max_width=max_width,
+                    max_height=max_height,
+                    decode_stats=True,
+                )
+                host_frames = None
+                for start in range(0, len(need), PYNVVIDEOCODEC_DECODE_BATCH_SIZE):
+                    chunk = need[start : start + PYNVVIDEOCODEC_DECODE_BATCH_SIZE]
+                    invalid_video = False
+                    try:
+                        frames = decoder.get_batch_frames_by_index(chunk)
+                    except Exception as exc:
+                        if not isinstance(
+                            exc,
+                            _pynvvideocodec_exception_types(nvc) + (IndexError,),
+                        ):
+                            raise
+                        invalid_video = True
+                    if invalid_video:
+                        raise ValueError("Invalid or unsupported video file.")
+                    # This decoder runs on the default stream (see `_construct`).
+                    torch.cuda.default_stream(stream.device).synchronize()
+                    for j, frame in zip(chunk, frames):
+                        stats[j] = unit_stats(
+                            nvdec_block_array(frame.ParseDecodeStats(), width),
+                            height,
+                            width,
+                            *GRID,
+                        )
+                        decoded.add(j)
+                    keep = [p for p, j in enumerate(chunk[: len(frames)]) if j in rows]
+                    if keep:
+                        device_frames = _pynvvc_frames_to_nhwc(
+                            torch.stack([torch.from_dlpack(frames[p]) for p in keep])
+                        )
+                        if device_frames.ndim != 4:
+                            raise ValueError(
+                                "PyNvVideoCodec returned frames with unexpected "
+                                f"shape {tuple(device_frames.shape)}"
+                            )
+                        if host_frames is None:
+                            host_frames = torch.empty(
+                                (len(idx), *device_frames.shape[1:]),
+                                dtype=device_frames.dtype,
+                                device="cpu",
+                                pin_memory=True,
+                            )
+                        for q, p in enumerate(keep):
+                            for k in rows[chunk[p]]:
+                                host_frames[k].copy_(
+                                    device_frames[q], non_blocking=True
+                                )
+                        del device_frames
+                    stream.synchronize()
+                    del frames
+                    if len(decoded) < start + len(chunk):
+                        break
+
+        t_decode = time.perf_counter()
+        # The sampled frames decoded before the first missing one.
+        valid = 0
+        while valid < len(idx) and idx[valid] in decoded:
+            valid += 1
+        if valid < len(idx):
+            logger.warning(
+                "pynvvideocodec video loading: expected %d frames but got %d.",
+                len(idx),
+                valid,
+            )
+        frames_out = (
+            np.empty((0,), dtype=np.uint8)
+            if host_frames is None
+            else host_frames[:valid].numpy()
+        )
+        if len(decoded) < len(need):
+            motion = CodecMotion(
+                "error",
+                codec=scan.codec,
+                reason=f"decoded {len(decoded)} of {len(need)} frames",
+                num_frames=total,
+            )
+            return frames_out, motion
+        scores, no_motion = scores_from_stats(windows, stats, height, width)
+        motion = CodecMotion(
+            "ok",
+            codec=scan.codec,
+            frames_indices=[int(i) for i in frame_idx],
+            frame_scores=scores,
+            keyframes=scan.keyframe_frames(),
+            num_frames=total,
+            no_motion=no_motion,
+            timing_ms={
+                "decode": (t_decode - t0) * 1e3,
+                "score": (time.perf_counter() - t_decode) * 1e3,
+                "decoded_frames": float(len(need)),
+            },
+        )
+        return frames_out, motion
+
+    @classmethod
     def decode_frames_pynvvideocodec(
         cls,
         loader_cls,
@@ -644,6 +826,8 @@ class PyNvVideoCodecVideoBackendMixin:
 
         from vllm.multimodal.gpu_ipc_memory import get_mm_gpu_ipc_pool
 
+        # Codec-aware resolution: read the motion vectors in the same decode.
+        want_motion = MOTION_REQUESTED.get()
         invalid_video = False
         try:
             decoder_max_width, decoder_max_height = cls._validate_decoder_caps(
@@ -657,7 +841,8 @@ class PyNvVideoCodecVideoBackendMixin:
                 nvc,
                 decoder_max_width,
                 decoder_max_height,
-                include_keyframes=keyframe_sampling is not None,
+                include_keyframes=keyframe_sampling is not None or want_motion,
+                decode_stats=want_motion,
             )
         except Exception as exc:
             if not isinstance(exc, _pynvvideocodec_exception_types(nvc)):
@@ -679,6 +864,31 @@ class PyNvVideoCodecVideoBackendMixin:
         charge_sampled_frames(len(frame_idx), gpu_source.width, gpu_source.height)
         raw_frame_bytes = len(frame_idx) * gpu_source.height * gpu_source.width * 3
         pool = get_mm_gpu_ipc_pool()
+        if want_motion and frame_idx:
+            if gpu_source.codec in NVDEC_MV_CODECS:
+                lease = contextlib.nullcontext()
+                if pool is not None and raw_frame_bytes:
+                    lease = pool.acquire(raw_frame_bytes * _PYNVVC_LEASE_MULTIPLIER)
+                with lease:
+                    frames, motion = cls._decode_with_motion(
+                        data,
+                        frame_idx,
+                        nvc,
+                        decoder_max_width,
+                        decoder_max_height,
+                        gpu_source,
+                    )
+                DECODED_MOTION.set(motion)
+                valid_frame_indices = frame_idx[: int(frames.shape[0])]
+                return frames, source, frame_idx, valid_frame_indices
+            DECODED_MOTION.set(
+                CodecMotion(
+                    "unsupported",
+                    codec=gpu_source.codec,
+                    reason=f"NVDEC exports no motion vectors for {gpu_source.codec!r}",
+                    num_frames=source.total_frames_num,
+                )
+            )
         if pool is None or raw_frame_bytes == 0:
             frames = cls._decode_to_pinned_host(
                 data,

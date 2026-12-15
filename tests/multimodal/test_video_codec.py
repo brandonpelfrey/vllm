@@ -171,3 +171,52 @@ def test_config_parse_and_metadata_round_trip():
     # Frames that no longer match the motion read fall back to default sizes.
     metadata["frames_indices"] = [0, 8]
     assert get_codec_motion(metadata) is None
+
+
+def test_nvdec_stats_score_like_exported_vectors():
+    """NVDEC macroblock statistics give the same unit sums as the equivalent
+    16 x 16 libavcodec vectors, and intra macroblocks leave area uncovered."""
+    from vllm.multimodal.video_codec.motion import (
+        frame_number_scan,
+        nvdec_block_array,
+        sample_windows,
+        scores_from_stats,
+        unit_stats,
+    )
+
+    width, height, cols, rows = 64, 48, 4, 3
+    n = cols * rows
+    cu_type = np.ones(n, dtype=np.int64)
+    cu_type[0] = 0  # intra macroblock
+    mv0_x = np.zeros(n, dtype=np.int64)
+    mv0_x[5] = 24  # 6 pixels
+    stats = {
+        "qp_luma": np.full(n, 30),
+        "cu_type": cu_type,
+        "mv0_x": mv0_x,
+        "mv0_y": np.zeros(n, dtype=np.int64),
+        "mv1_x": np.array([], dtype=np.int64),
+        "mv1_y": np.array([], dtype=np.int64),
+    }
+    blocks = nvdec_block_array(stats, width)
+    assert blocks is not None and len(blocks) == n - 1
+    moving = blocks[blocks[:, 4] == 24]
+    assert moving[0, 0] == 1 * 16 + 8 and moving[0, 1] == 1 * 16 + 8
+    st = unit_stats(blocks, height, width, rows, cols)
+    assert st is not None
+    assert st[4, 0] == 0  # the intra macroblock is not covered
+    assert st[2, 5] == 256 * 24  # area * motion in quarter pixels
+
+    all_intra = dict(stats, cu_type=np.zeros(n, dtype=np.int64))
+    assert nvdec_block_array(all_intra, width) is None
+    assert nvdec_block_array(dict(stats, cu_type=np.ones(n + 1)), width) is None
+
+    scan = frame_number_scan("h264", width, height, 8, [0])
+    windows = sample_windows([0, 4], scan)
+    assert windows[0].frames == (0, 1, 2, 3)  # keyframe: look ahead
+    per_frame = {j: (None if j == 0 else st) for j in range(8)}
+    scores, no_motion = scores_from_stats(
+        windows, per_frame, height, width, (rows, cols)
+    )
+    assert scores.shape == (2, rows, cols) and no_motion == 0
+    assert scores[1, 1, 1] > scores[1, 2, 2]  # the moving macroblock

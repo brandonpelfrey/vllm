@@ -44,6 +44,10 @@ import numpy.typing as npt
 # Decoders that export motion vectors through libavcodec's `+export_mvs`.
 # H.265, VP9 and AV1 decoders in FFmpeg do not export them.
 MV_CODECS = frozenset({"h264", "mpeg4", "mpeg2video", "mpeg1video", "h263"})
+# Codecs whose NVDEC decode statistics (PyNvVideoCodec `enableDecodeStats`)
+# carry motion vectors: one per 16 x 16 macroblock and reference list.
+NVDEC_MV_CODECS = frozenset({"h264", "hevc"})
+NVDEC_MB = 16
 GRID = (16, 16)  # units the picture is scored on (rows, columns)
 WINDOW = 4  # frames of motion per sampled frame
 KEYFRAME_RETRY = 8  # earlier keyframes tried when a GOP decode comes up short
@@ -187,6 +191,56 @@ def motion_vector_array(frame) -> npt.NDArray[np.int32] | None:
     ).astype(np.int32)
 
 
+def nvdec_block_array(
+    stats: dict[str, Any], width: int
+) -> npt.NDArray[np.int32] | None:
+    """One frame's NVDEC decode statistics as `motion_vector_array` rows, or
+    None for a frame without inter macroblocks.
+
+    NVDEC reports one vector per 16 x 16 macroblock and reference list in
+    quarter pixels, with `cu_type` 0 for intra macroblocks. Every inter
+    macroblock becomes a 16 x 16 block with its list-0 vector; a non-zero
+    list-1 vector adds a second entry, as libavcodec lists the two vectors of a
+    bi-predicted block. Partitions finer than a macroblock are not reported, so
+    the block-size term of the score is 0 here.
+    """
+    cu_type = np.asarray(stats["cu_type"])
+    n = cu_type.size
+    cols = (width + NVDEC_MB - 1) // NVDEC_MB
+    if n == 0 or n % cols:
+        return None
+    inter = cu_type != 0
+    if not inter.any():
+        return None
+    rows, columns = np.divmod(np.arange(n), cols)
+    parts = []
+    for kx, ky, source in (("mv0_x", "mv0_y", -1), ("mv1_x", "mv1_y", 1)):
+        if len(stats.get(kx, ())) != n:
+            continue
+        mx = np.asarray(stats[kx])
+        my = np.asarray(stats[ky])
+        sel = inter if source < 0 else inter & ((mx != 0) | (my != 0))
+        k = int(sel.sum())
+        parts.append(
+            np.stack(
+                [
+                    columns[sel] * NVDEC_MB + NVDEC_MB // 2,
+                    rows[sel] * NVDEC_MB + NVDEC_MB // 2,
+                    np.full(k, NVDEC_MB),
+                    np.full(k, NVDEC_MB),
+                    mx[sel],
+                    my[sel],
+                    np.full(k, source),
+                    np.full(k, 4),  # quarter pixels
+                ],
+                1,
+            )
+        )
+    if not parts:
+        return None
+    return np.concatenate(parts).astype(np.int32)
+
+
 def unit_stats(
     mv: npt.NDArray[np.int32] | None, height: int, width: int, gh: int, gw: int
 ) -> npt.NDArray[np.float64] | None:
@@ -259,6 +313,42 @@ def window_score(
     intra = np.clip(1.0 - S[:, 4] / unit_area, 0.0, 1.0).mean(0)
     score = (W_SIZE * size + W_MOTION * motion) * (1.0 - skipped * (1.0 - SKIP_PEN))
     return ((1.0 - intra) * score + intra * INTRA).reshape(gh, gw)
+
+
+def scores_from_stats(
+    windows: list[Window],
+    stats: dict[int, npt.NDArray[np.float64] | None],
+    height: int,
+    width: int,
+    grid: tuple[int, int] = GRID,
+) -> tuple[npt.NDArray[np.float32], int]:
+    """Score grid of every window from per-frame `unit_stats`, and the number
+    of windows without any vectors (scored as intra)."""
+    gh, gw = grid
+    scores = np.zeros((len(windows), gh, gw), dtype=np.float32)
+    no_motion = 0
+    for k, win in enumerate(windows):
+        score = window_score([stats.get(j) for j in win.frames], height, width, gh, gw)
+        if score is None:  # an all-intra stretch: scored as intra
+            no_motion += 1
+            score = np.full((gh, gw), INTRA)
+        scores[k] = score
+    return scores, no_motion
+
+
+def frame_number_scan(
+    codec: str,
+    width: int,
+    height: int,
+    num_frames: int,
+    keyframes: list[int] | tuple[int, ...],
+) -> PacketScan:
+    """A `PacketScan` for a decoder that numbers frames itself (pts = frame
+    number), from its frame count and keyframe frame numbers."""
+    kf = sorted({int(k) for k in keyframes if 0 <= int(k) < num_frames})
+    if num_frames <= 0 or not kf or kf[0] != 0:
+        raise CodecMotionError("the first frame is not a keyframe")
+    return PacketScan(codec, width, height, tuple(range(num_frames)), tuple(kf))
 
 
 @dataclass
@@ -417,15 +507,12 @@ def score_frames(
     no_motion = 0
     for job, res in zip(jobs, results):
         rgb.update(res.rgb)
-        for k in job.windows:
-            win = windows[k]
-            score = window_score(
-                [res.stats[j] for j in win.frames], res.height, res.width, gh, gw
-            )
-            if score is None:  # an all-intra stretch: scored as intra
-                no_motion += 1
-                score = np.full((gh, gw), INTRA)
-            scores[k] = score
+        job_windows = [windows[k] for k in job.windows]
+        job_scores, job_no_motion = scores_from_stats(
+            job_windows, res.stats, res.height, res.width, grid
+        )
+        scores[job.windows] = job_scores
+        no_motion += job_no_motion
     t_end = time.perf_counter()
     motion = CodecMotion(
         "ok",
@@ -490,9 +577,15 @@ def read_motion(
 
 
 # Motion that a decoder computed while it decoded the frames (the `codec_pyav`
-# backend); `attach_codec_motion` takes it instead of reading the stream again.
+# and `pynvvideocodec` backends); `attach_codec_motion` takes it instead of
+# reading the stream again.
 DECODED_MOTION: ContextVar[CodecMotion | None] = ContextVar(
     "vllm_codec_decoded_motion", default=None
+)
+# Set while a video is loaded for codec-aware resolution: decoders that can
+# read motion during the decode (`pynvvideocodec`) then do so.
+MOTION_REQUESTED: ContextVar[bool] = ContextVar(
+    "vllm_codec_motion_requested", default=False
 )
 
 

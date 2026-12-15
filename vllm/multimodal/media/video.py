@@ -24,7 +24,7 @@ from vllm.utils.sparse_utils import (
 
 from ..video import VIDEO_LOADER_REGISTRY, DecodedFrames
 from ..video_codec import CODEC_KWARG, CodecResolutionConfig, attach_codec_motion
-from ..video_codec.motion import DECODED_MOTION
+from ..video_codec.motion import DECODED_MOTION, MOTION_REQUESTED
 from ..video_decoders import (
     SampledFramesCharge,
     charging_sampled_frames,
@@ -162,6 +162,7 @@ class VideoMediaIO(MediaIO[MediaWithBytes[tuple[DecodedFrames, dict[str, Any]]]]
         # oversized sample is rejected before its frames are allocated.
         frames_charge = None if budget is None else SampledFramesCharge(budget.charge)
         decoded_motion = DECODED_MOTION.set(None)
+        motion_requested = MOTION_REQUESTED.set(self.codec_config is not None)
         try:
             with charging_sampled_frames(frames_charge):
                 video = self.video_loader.load_bytes(
@@ -174,6 +175,7 @@ class VideoMediaIO(MediaIO[MediaWithBytes[tuple[DecodedFrames, dict[str, Any]]]]
                     attach_codec_motion(data, dict(metadata), self.codec_config),
                 )
         finally:
+            MOTION_REQUESTED.reset(motion_requested)
             DECODED_MOTION.reset(decoded_motion)
         frames = video[0] if isinstance(video, tuple) else video
         shape = getattr(frames, "shape", None)
