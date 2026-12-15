@@ -31,6 +31,8 @@ from vllm.model_executor.models.parakeet import ParakeetExtractor
 from vllm.multimodal.inputs import AudioItem
 from vllm.multimodal.processing.context import is_profiling_media
 from vllm.multimodal.processing.processor import PromptUpdateDetails, cached_encode
+from vllm.multimodal.video_codec import SizeOption, codec_plan, get_codec_motion
+from vllm.multimodal.video_codec.evs import retained_tokens_count
 from vllm.multimodal.video_prune.evs import compute_retained_tokens_count
 from vllm.platforms import current_platform
 from vllm.tokenizers.hf import HfTokenizer
@@ -370,6 +372,21 @@ def get_video_target_size_and_feature_size(
         (target_w // patch_size) * downsample_ratio
     )
     return target_w, target_h, feature_size
+
+
+def codec_tubelet_tokens(
+    tubelet_hw: torch.Tensor | Sequence[Sequence[int]],
+    patch_size: int,
+    downsample_ratio: float,
+) -> list[int]:
+    """LLM tokens of every tubelet, from the (h, w) pixel size of each."""
+    return [
+        int((int(h) // patch_size) * downsample_ratio)
+        * int((int(w) // patch_size) * downsample_ratio)
+        for h, w in (
+            tubelet_hw.tolist() if isinstance(tubelet_hw, torch.Tensor) else tubelet_hw
+        )
+    ]
 
 
 def video_to_pixel_values(
@@ -1207,6 +1224,96 @@ class NanoNemotronVLProcessor(BaseNanoNemotronVLProcessor):
         )
         return height, width
 
+    def _video_size_options(self, video: npt.NDArray) -> list[SizeOption]:
+        """Frame sizes a tubelet of `video` can be embedded at, ordered by
+        tokens, the default size (`_video_frame_size`) last."""
+        patch_size: int = self.config.patch_size
+        downsample_ratio: float = self.config.downsample_ratio
+        dense_h, dense_w = self._video_frame_size(video)
+
+        def tokens(h: int, w: int) -> int:
+            return int((h // patch_size) * downsample_ratio) * int(
+                (w // patch_size) * downsample_ratio
+            )
+
+        dense_tokens = tokens(dense_h, dense_w)
+        sizes: dict[int, tuple[int, int]] = {}
+        if self.video_target_num_patches is not None:
+            for target in range(4, self.video_target_num_patches):
+                w, h, n = get_video_target_size_and_feature_size(
+                    orig_w=video.shape[2],
+                    orig_h=video.shape[1],
+                    target_patches=target,
+                    maintain_aspect_ratio=self.video_maintain_aspect_ratio,
+                    patch_size=patch_size,
+                    downsample_ratio=downsample_ratio,
+                )
+                if 0 < n < dense_tokens:
+                    sizes.setdefault(n, (h, w))
+        else:
+            unit = int(round(patch_size / downsample_ratio))
+            for side in range(unit, dense_h, unit):
+                n = tokens(side, side)
+                if 0 < n < dense_tokens:
+                    sizes.setdefault(n, (side, side))
+        options = [SizeOption(h, w, n) for n, (h, w) in sorted(sizes.items())]
+        options.append(SizeOption(dense_h, dense_w, dense_tokens))
+        return options
+
+    def _codec_tubelet_sizes(
+        self, video: npt.NDArray, metadata: dict[str, Any]
+    ) -> list[tuple[int, int]] | None:
+        """Size of every tubelet from the video's motion (codec-aware
+        resolution), or None when the video has no usable motion."""
+        codec = get_codec_motion(metadata)
+        if codec is None:
+            return None
+        motion, keep, keyframe_every = codec
+        plan = codec_plan(
+            motion.frame_scores,
+            motion.frames_indices,
+            motion.keyframes,
+            self._video_size_options(video),
+            keep,
+            tubelet=self.video_temporal_patch_size,
+            keyframe_every=keyframe_every,
+        )
+        return [(o.height, o.width) for o in plan.sizes]
+
+    def _codec_video_to_pixel_values(
+        self,
+        video: npt.NDArray,
+        tubelet_hw: list[tuple[int, int]],
+    ) -> torch.Tensor:
+        """Resize each tubelet of `video` to its own size: the tubelets'
+        (T, C, h, w) pixels, flattened and concatenated in tubelet order."""
+        if isinstance(video, torch.Tensor):
+            video = video.cpu().numpy()
+        T = self.video_temporal_patch_size
+        frames = torch.from_numpy(np.ascontiguousarray(video))
+        groups: dict[tuple[int, int], list[int]] = {}
+        for g, hw in enumerate(tubelet_hw):
+            groups.setdefault(hw, []).append(g)
+        parts: list[torch.Tensor | None] = [None] * len(tubelet_hw)
+        for (h, w), tubelets in groups.items():
+            idx = [
+                f for g in tubelets for f in range(g * T, min((g + 1) * T, len(frames)))
+            ]
+            px = _bicubic_resize_and_normalize(
+                frames[idx],
+                size=None if frames.shape[1:3] == (h, w) else (h, w),
+                norm_mean=self.norm_mean,
+                norm_std=self.norm_std,
+                do_cpu_normalize=self.do_cpu_normalize,
+                dtype=self.dtype,
+            )
+            start = 0
+            for g in tubelets:
+                n = min((g + 1) * T, len(frames)) - g * T
+                parts[g] = px[start : start + n].reshape(-1)
+                start += n
+        return torch.cat([p for p in parts if p is not None])
+
     def _preprocess_video(
         self,
         text: list[str],
@@ -1217,6 +1324,12 @@ class NanoNemotronVLProcessor(BaseNanoNemotronVLProcessor):
 
         videos_lst = [v[0] for v in videos]
         video_metadata_lst = [v[1] for v in videos]
+
+        codec_sizes = [
+            self._codec_tubelet_sizes(video, metadata) for video, metadata in videos
+        ]
+        if any(sizes is not None for sizes in codec_sizes):
+            return self._preprocess_codec_video(text, videos, codec_sizes)
 
         if self.device_resize:
             # The model resizes the decoded frames on its device.
@@ -1320,6 +1433,71 @@ class NanoNemotronVLProcessor(BaseNanoNemotronVLProcessor):
 
         return text, video_inputs
 
+    def _preprocess_codec_video(
+        self,
+        text: list[str],
+        videos: list[tuple[npt.NDArray, dict[str, Any]]],
+        codec_sizes: list[list[tuple[int, int]] | None],
+    ) -> tuple[list[str], dict[str, Any]]:
+        """`_preprocess_video` with a size per tubelet (codec-aware
+        resolution). Videos without usable motion keep the default size for
+        every tubelet. Pixels go out as one flat tensor per video."""
+        T = self.video_temporal_patch_size
+        patch_size: int = self.config.patch_size
+        downsample_ratio = self.config.downsample_ratio
+        pixels, tubelet_hw_lst, frame_sizes = [], [], []
+        for (video, _), sizes in zip(videos, codec_sizes):
+            num_tubelets = math.ceil(len(video) / T)
+            if sizes is None:
+                sizes = [self._video_frame_size(video)] * num_tubelets
+            assert len(sizes) == num_tubelets, (len(sizes), num_tubelets)
+            pixels.append(self._codec_video_to_pixel_values(video, sizes))
+            tubelet_hw_lst.append(torch.tensor(sizes, dtype=torch.int64))
+            frame_sizes.append(self._video_frame_size(video))
+
+        frame_duration_ms_lst = [int(1000.0 / md["fps"]) for _, md in videos]
+        frames_indices_lst = [md["frames_indices"] for _, md in videos]
+        video_inputs: dict[str, Any] = {
+            "pixel_values_codec_video": pixels,
+            "video_tubelet_hw": tubelet_hw_lst,
+            "video_frame_sizes": torch.tensor(frame_sizes),
+            "video_num_patches": torch.tensor([len(v) for v, _ in videos]),
+            "frames_indices": frames_indices_lst,
+            "frame_duration_ms": torch.tensor(frame_duration_ms_lst),
+        }
+        use_video_pruning = (
+            self.video_pruning_rate is not None and self.video_pruning_rate > 0.0
+        )
+        for tubelet_hw, frames_indices, frame_duration_ms in zip(
+            tubelet_hw_lst, frames_indices_lst, frame_duration_ms_lst
+        ):
+            tokens_per_frame = codec_tubelet_tokens(
+                tubelet_hw, patch_size, downsample_ratio
+            )
+            if use_video_pruning:
+                assert self.video_pruning_rate is not None
+                num_tokens = retained_tokens_count(
+                    tokens_per_frame, self.video_pruning_rate
+                )
+                tokens_per_frame = [num_tokens] + [0] * (len(tokens_per_frame) - 1)
+            video_repl = self.get_video_repl(
+                tokens_per_frame=tokens_per_frame,
+                frames_indices=frames_indices,
+                frame_duration_ms=frame_duration_ms,
+                tokenizer=self.tokenizer,
+                img_start_token_ids=self._img_start_token_ids,
+                img_end_token_ids=self._img_end_token_ids,
+                img_context_token_ids=self._img_context_token_ids,
+                video_temporal_patch_size=T,
+                select_token_ids=not use_video_pruning,
+            )
+            video_repl_text = self.tokenizer.decode(
+                video_repl.full, skip_special_tokens=False
+            )
+            text = [t.replace("<video>", video_repl_text, 1) for t in text]
+
+        return text, video_inputs
+
     def _preprocess_audio(
         self,
         text: list[str],
@@ -1403,7 +1581,12 @@ class NanoNemotronVLProcessor(BaseNanoNemotronVLProcessor):
         # Videos of different sizes can't be stacked: bypass BatchFeature.
         video_pixels = {
             key: combined_inputs.pop(key)
-            for key in ("pixel_values_raw_video", "pixel_values_flat_video")
+            for key in (
+                "pixel_values_raw_video",
+                "pixel_values_flat_video",
+                "pixel_values_codec_video",
+                "video_tubelet_hw",
+            )
             if key in combined_inputs
         }
 

@@ -1,0 +1,173 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Codec-aware video resolution: motion read, tubelet plan, variable EVS."""
+
+import io
+
+import numpy as np
+import pytest
+import torch
+
+from vllm.multimodal.video_codec import (
+    CODEC_METADATA_KEY,
+    CodecResolutionConfig,
+    SizeOption,
+    attach_codec_motion,
+    codec_plan,
+    get_codec_motion,
+    read_motion,
+)
+from vllm.multimodal.video_codec.evs import (
+    retained_tokens_count,
+    variable_retention_mask,
+)
+from vllm.multimodal.video_codec.plan import keyframe_tubelets, size_multipliers
+from vllm.multimodal.video_prune.evs import compute_retention_mask
+
+
+def _square_options(max_units: int = 16, unit: int = 32) -> list[SizeOption]:
+    return [SizeOption(n * unit, n * unit, n * n) for n in range(1, max_units + 1)]
+
+
+def _encode_clip(codec: str, num_frames: int = 48, gop: int = 12) -> bytes:
+    """A small synthetic clip: a square moving over a still background, then
+    a cut to a different scene. Encoded here only to have a test stream."""
+    av = pytest.importorskip("av")
+    buf = io.BytesIO()
+    with av.open(buf, mode="w", format="mp4") as container:
+        stream = container.add_stream(codec, rate=24)
+        ctx = stream.codec_context
+        ctx.width, ctx.height, ctx.pix_fmt = 128, 96, "yuv420p"
+        ctx.gop_size = gop
+        if codec == "libx264":
+            ctx.options = {"bf": "0", "sc_threshold": "0"}
+        ramp = np.linspace(0, 200, 128, dtype=np.uint8)
+        background = np.broadcast_to(ramp[None, :, None], (96, 128, 3)).copy()
+        other = background[:, ::-1].copy()
+        yy, xx = np.mgrid[0:32, 0:32]
+        square = (((yy // 4 + xx // 4) % 2) * 255).astype(np.uint8)[..., None]
+        for i in range(num_frames):
+            img = (background if i < num_frames // 2 else other).copy()
+            x = (3 * i) % 96
+            img[40:72, x : x + 32] = square
+            frame = av.VideoFrame.from_ndarray(img, format="rgb24")
+            for packet in stream.encode(frame):
+                container.mux(packet)
+        for packet in stream.encode():
+            container.mux(packet)
+    return buf.getvalue()
+
+
+@pytest.mark.parametrize("codec", ["libx264", "mpeg4"])
+def test_read_motion_scores_moving_area(codec: str):
+    data = _encode_clip(codec)
+    indices = list(range(2, 48, 4))
+    motion = read_motion(data, indices, workers=2)
+    assert motion.ok, motion.reason
+    assert motion.frame_scores is not None
+    assert motion.frame_scores.shape == (len(indices), 16, 16)
+    assert motion.keyframes[0] == 0
+    # The moving square spans rows 40..72 of 96: those units score higher than
+    # the still rows above it.
+    moving = motion.frame_scores[:, 7:12].mean()
+    still = motion.frame_scores[:, 0:5].mean()
+    assert moving > still
+    # Single-threaded and the deblocking-on decode give the same scores.
+    same = read_motion(data, indices, workers=1, fast=False)
+    np.testing.assert_allclose(same.frame_scores, motion.frame_scores)
+
+
+def test_read_motion_unsupported_and_garbage():
+    assert read_motion(b"not a video", [0]).status == "error"
+
+
+def test_plan_stays_within_budget_and_keeps_keyframes():
+    rng = np.random.default_rng(0)
+    frames = 128
+    scores = rng.random((frames, 16, 16)).astype(np.float32)
+    indices = list(range(0, frames * 10, 10))
+    keyframes = list(range(0, frames * 10, 250))
+    options = _square_options()
+    for keep in (0.25, 0.5, 0.75, 1.0):
+        plan = codec_plan(scores, indices, keyframes, options, keep, tubelet=2)
+        assert len(plan.sizes) == frames // 2
+        assert plan.tokens <= plan.facts["budget"]
+        assert len(plan.keyframe_tubelets) == frames // 2 // 16
+        for g in plan.keyframe_tubelets:
+            assert plan.sizes[g] == options[-1]
+        # The plan uses most of a budget it can reach.
+        if keep <= 0.75:
+            assert plan.tokens >= 0.9 * plan.facts["budget"]
+
+
+def test_plan_all_dense_when_every_tubelet_is_a_keyframe():
+    scores = np.random.default_rng(1).random((16, 16, 16))
+    options = _square_options()
+    plan = codec_plan(
+        scores, list(range(16)), [0], options, 1.0, tubelet=2, keyframe_every=1
+    )
+    assert all(size == options[-1] for size in plan.sizes)
+
+
+def test_plan_rejects_bad_inputs():
+    scores = np.zeros((4, 16, 16))
+    with pytest.raises(ValueError):
+        codec_plan(scores, [0, 1, 2, 3], [0], _square_options(), 0.0)
+    with pytest.raises(ValueError):
+        codec_plan(scores, [0, 1, 2, 3], [0], _square_options()[::-1], 0.5)
+
+
+def test_size_multipliers_and_scene_cuts():
+    m = size_multipliers(np.array([1.0, 1.0, 4.0, 0.1]))
+    assert m.mean() == pytest.approx(1.0)
+    assert np.all(size_multipliers(np.zeros(3)) == 1.0)
+    # Keyframes every 30 frames plus an extra one at 75: a cut.
+    grids = np.zeros((8, 16, 16))
+    chosen, info = keyframe_tubelets(
+        list(range(0, 160, 10)), [0, 30, 60, 75, 90, 120, 150], 8, 2, 1, grids
+    )
+    assert info["scene_cuts"] == 1
+    assert chosen == [4]  # frame 75 -> first sample at 80 -> position 8 -> tubelet 4
+
+
+def test_variable_evs_equals_evs_on_equal_grids():
+    torch.manual_seed(0)
+    T, h, w, d = 6, 4, 7, 16
+    embeds = torch.randn(T * h * w, d)
+    for q in (0.25, 0.5, 0.75):
+        ref = compute_retention_mask(embeds, (T, h, w), spatial_merge_size=1, q=q)
+        mask, kept = variable_retention_mask(embeds, [(h, w)] * T, q)
+        assert torch.equal(ref, mask)
+        assert sum(kept) == int(ref.sum())
+
+
+def test_variable_evs_on_mixed_grids():
+    torch.manual_seed(0)
+    grids = [(4, 6), (2, 3), (4, 6), (3, 5)]
+    embeds = torch.randn(sum(a * b for a, b in grids), 8)
+    mask, kept = variable_retention_mask(embeds, grids, 0.5)
+    assert kept[0] == 24  # the first tubelet is always kept
+    assert sum(kept) == int(mask.sum()) == retained_tokens_count([24, 6, 24, 15], 0.5)
+
+
+def test_config_parse_and_metadata_round_trip():
+    assert CodecResolutionConfig.parse(None) is None
+    assert CodecResolutionConfig.parse({"enabled": False}) is None
+    assert CodecResolutionConfig.parse(0.5).keep == 0.5
+    assert CodecResolutionConfig.parse({"keep": 0.25, "workers": 2}).workers == 2
+    for bad in ({"keep": 0}, {"keep": 1.5}, {"nope": 1}, "x"):
+        with pytest.raises(ValueError):
+            CodecResolutionConfig.parse(bad)
+
+    data = _encode_clip("libx264")
+    metadata = {"frames_indices": [0, 8, 16, 24, 32, 40]}
+    attach_codec_motion(data, metadata, CodecResolutionConfig(keep=0.5))
+    assert metadata[CODEC_METADATA_KEY]["status"] == "ok"
+    codec = get_codec_motion(metadata)
+    assert codec is not None
+    motion, keep, keyframe_every = codec
+    assert keep == 0.5 and keyframe_every == 16
+    assert motion.frame_scores.shape == (6, 16, 16)
+    # Frames that no longer match the motion read fall back to default sizes.
+    metadata["frames_indices"] = [0, 8]
+    assert get_codec_motion(metadata) is None

@@ -87,6 +87,10 @@ from vllm.multimodal.processing.processor import (
     PromptUpdate,
     cached_encode,
 )
+from vllm.multimodal.video_codec.evs import (
+    retained_tokens_count,
+    variable_retention_mask,
+)
 from vllm.multimodal.video_prune.evs import (
     compute_retained_tokens_count,
     compute_retention_mask,
@@ -103,6 +107,7 @@ from vllm.transformers_utils.processors.nano_nemotron_vl import (
     BaseNanoNemotronVLProcessor,
     DynamicResolutionImageTiler,
     NanoNemotronVLProcessor,
+    codec_tubelet_tokens,
     cvcuda_bicubic_resize,
     get_video_target_size_and_feature_size,
 )
@@ -204,8 +209,24 @@ class NanoNemotronVLVideoEmbeddingInputs(TensorSchema):
     data: Annotated[torch.Tensor | list[torch.Tensor], TensorShape("n", "f", "h")]
 
 
+class NanoNemotronVLVideoCodecInputs(TypedDict):
+    """Video frames with a size per tubelet (codec-aware resolution).
+
+    `pixel_values[i]` holds video i's tubelets, each (T, 3, h, w) flattened,
+    in order; `tubelet_hw[i]` is the (num_tubelets, 2) pixel size of each."""
+
+    type: Literal["pixel_values_codec_video"]
+    pixel_values: list[torch.Tensor]
+    tubelet_hw: list[torch.Tensor]
+    num_frames: list[int]
+    frames_indices: list[list[int]]
+    frame_duration_ms: list[int]
+
+
 NanoNemotronVLVideoInputs: TypeAlias = (
-    NanoNemotronVLVideoPixelInputs | NanoNemotronVLVideoEmbeddingInputs
+    NanoNemotronVLVideoPixelInputs
+    | NanoNemotronVLVideoEmbeddingInputs
+    | NanoNemotronVLVideoCodecInputs
 )
 
 
@@ -415,6 +436,9 @@ class NanoNemotronVLMultiModalProcessor(
     def _get_video_fields_config(self, hf_inputs: BatchFeature):
         return dict(
             pixel_values_flat_video=MultiModalFieldConfig.batched("video"),
+            # Codec-aware resolution: a size per tubelet.
+            pixel_values_codec_video=MultiModalFieldConfig.batched("video"),
+            video_tubelet_hw=MultiModalFieldConfig.batched("video", keep_on_cpu=True),
             pixel_values_raw_video=MultiModalFieldConfig.batched(
                 "video", keep_on_cpu=True
             ),
@@ -555,7 +579,21 @@ class NanoNemotronVLMultiModalProcessor(
             assert num_tubelets is not None
 
             video_pruning_rate = self.info.ctx.get_mm_config().video_pruning_rate
-            if video_pruning_rate is not None and video_pruning_rate > 0.0:
+            tubelet_hw = out_mm_data.get("video_tubelet_hw")
+            if tubelet_hw is not None:
+                # Codec-aware resolution: a size per tubelet.
+                tubelet_tokens = codec_tubelet_tokens(
+                    tubelet_hw[item_idx], patch_size, downsample_ratio
+                )
+                assert len(tubelet_tokens) == num_tubelets
+                if video_pruning_rate is not None and video_pruning_rate > 0.0:
+                    num_tokens = retained_tokens_count(
+                        tubelet_tokens, video_pruning_rate
+                    )
+                    tokens_per_frame = [num_tokens] + [0] * (num_tubelets - 1)
+                else:
+                    tokens_per_frame = tubelet_tokens
+            elif video_pruning_rate is not None and video_pruning_rate > 0.0:
                 # Start of EVS-specific code
                 num_tokens = compute_retained_tokens_count(
                     tokens_per_frame=feature_size,
@@ -1503,6 +1541,12 @@ class NemotronH_Nano_VL_V2(
     def _parse_and_validate_video_input(
         self, **kwargs: object
     ) -> NanoNemotronVLVideoInputs | None:
+        pixel_values_codec_video = kwargs.pop("pixel_values_codec_video", None)
+        video_tubelet_hw = kwargs.pop("video_tubelet_hw", None)
+        if pixel_values_codec_video is not None:
+            return self._parse_codec_video_input(
+                pixel_values_codec_video, video_tubelet_hw, **kwargs
+            )
         pixel_values_flat_video = kwargs.pop("pixel_values_flat_video", None)
         pixel_values_raw_video = kwargs.pop("pixel_values_raw_video", None)
         video_frame_sizes = kwargs.pop("video_frame_sizes", None)
@@ -1579,6 +1623,119 @@ class NemotronH_Nano_VL_V2(
 
         raise AssertionError("This line should be unreachable.")
 
+    @staticmethod
+    def _per_video(value: object) -> list:
+        """A batched field as a list with one entry per video."""
+        if isinstance(value, torch.Tensor):
+            return list(value.unbind(0))
+        assert isinstance(value, (list, tuple))
+        return list(value)
+
+    def _parse_codec_video_input(
+        self,
+        pixel_values: object,
+        tubelet_hw: object,
+        **kwargs: object,
+    ) -> NanoNemotronVLVideoCodecInputs:
+        pixels = self._per_video(pixel_values)
+        hw = [torch.as_tensor(x).reshape(-1, 2) for x in self._per_video(tubelet_hw)]
+        num_frames = [int(n) for n in self._per_video(kwargs["video_num_patches"])]
+        frames_indices = [
+            torch.as_tensor(f).flatten().tolist()
+            for f in self._per_video(kwargs["frames_indices"])
+        ]
+        frame_duration_ms = [
+            int(d) for d in self._per_video(kwargs["frame_duration_ms"])
+        ]
+        assert len(pixels) == len(hw) == len(num_frames), (
+            len(pixels),
+            len(hw),
+            len(num_frames),
+        )
+        return NanoNemotronVLVideoCodecInputs(
+            type="pixel_values_codec_video",
+            pixel_values=pixels,
+            tubelet_hw=hw,
+            num_frames=num_frames,
+            frames_indices=frames_indices,
+            frame_duration_ms=frame_duration_ms,
+        )
+
+    def _embed_codec_video(
+        self, flat: torch.Tensor, tubelet_hw: torch.Tensor, num_frames: int
+    ) -> torch.Tensor:
+        """Embeddings of one video whose tubelets have their own sizes: the
+        tubelets of one size go through the vision tower together (tubelets
+        never attend to each other), then return to their order."""
+        T = self.video_temporal_patch_size
+        sizes = [(int(h), int(w)) for h, w in tubelet_hw.tolist()]
+        frames_per = [min((g + 1) * T, num_frames) - g * T for g in range(len(sizes))]
+        chunks = flat.split([n * 3 * h * w for n, (h, w) in zip(frames_per, sizes)])
+        tubelets = [
+            c.view(n, 3, h, w) for c, n, (h, w) in zip(chunks, frames_per, sizes)
+        ]
+        groups: dict[tuple[int, int], list[int]] = {}
+        for g, hw in enumerate(sizes):
+            groups.setdefault(hw, []).append(g)
+        out: list[torch.Tensor | None] = [None] * len(sizes)
+        for members in groups.values():
+            frames = []
+            for g in members:
+                t = tubelets[g]
+                if T > 1 and t.shape[0] < T:  # pad as RADIO does: repeat last
+                    t = torch.cat([t, t[-1:].expand(T - t.shape[0], -1, -1, -1)])
+                frames.append(t)
+            pixel_values = torch.cat(frames)
+            embeds = self.extract_feature(
+                pixel_values, num_frames=pixel_values.shape[0] if T > 1 else None
+            )
+            for g, e in zip(members, embeds.unbind(0)):
+                out[g] = e
+        return torch.cat([e for e in out if e is not None])
+
+    def _process_codec_video_input(
+        self, video_input: NanoNemotronVLVideoCodecInputs
+    ) -> tuple[torch.Tensor, ...]:
+        T = self.video_temporal_patch_size
+        patch_size = self.config.patch_size
+        downsample_ratio = self.config.downsample_ratio
+        q = self.video_pruning_rate
+        out: tuple[torch.Tensor, ...] = ()
+        for flat, hw, nf, frames_indices, frame_duration_ms in zip(
+            video_input["pixel_values"],
+            video_input["tubelet_hw"],
+            video_input["num_frames"],
+            video_input["frames_indices"],
+            video_input["frame_duration_ms"],
+        ):
+            embeds = self._embed_codec_video(flat, hw, nf)
+            hidden_size = embeds.shape[-1]
+            embeds = embeds.view(-1, hidden_size)
+            if q is None or q <= 0.0:
+                out += (embeds,)
+                continue
+            grids = [
+                (
+                    int((int(h) // patch_size) * downsample_ratio),
+                    int((int(w) // patch_size) * downsample_ratio),
+                )
+                for h, w in hw.tolist()
+            ]
+            assert codec_tubelet_tokens(hw, patch_size, downsample_ratio) == [
+                a * b for a, b in grids
+            ]
+            mask, kept = variable_retention_mask(embeds, grids, q)
+            out += (
+                self._create_final_video_embeddings(
+                    embeds[mask],
+                    kept,
+                    frames_indices,
+                    frame_duration_ms,
+                    video_temporal_patch_size=T,
+                ),
+            )
+        return out
+
     def _parse_and_validate_multimodal_inputs(
         self, **kwargs: object
     ) -> NanoNemotronVLMultiModalInputs:
@@ -1593,7 +1750,12 @@ class NemotronH_Nano_VL_V2(
                 modalities["images"] = self._parse_and_validate_image_input(**kwargs)
             if (
                 input_key
-                in ("pixel_values_flat_video", "pixel_values_raw_video", "video_embeds")
+                in (
+                    "pixel_values_flat_video",
+                    "pixel_values_raw_video",
+                    "pixel_values_codec_video",
+                    "video_embeds",
+                )
                 and "videos" not in modalities
             ):
                 modalities["videos"] = self._parse_and_validate_video_input(**kwargs)
@@ -1661,6 +1823,10 @@ class NemotronH_Nano_VL_V2(
                 assert video_input is not None
                 if video_input["type"] == "video_embeds":
                     video_embeddings = video_input["data"]
+                elif video_input["type"] == "pixel_values_codec_video":
+                    video_embeddings = self._process_codec_video_input(
+                        cast(NanoNemotronVLVideoCodecInputs, video_input)
+                    )
                 else:
                     assert isinstance(video_input, NanoNemotronVLVideoPixelInputs)
                     video_embeddings = self._process_video_input(video_input)
