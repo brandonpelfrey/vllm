@@ -26,7 +26,13 @@ from typing import Any
 
 from vllm.logger import init_logger
 
-from .motion import MV_CODECS, CodecMotion, default_workers, read_motion
+from .motion import (
+    DECODED_MOTION,
+    MV_CODECS,
+    CodecMotion,
+    default_workers,
+    read_motion,
+)
 from .plan import CodecPlan, SizeOption, codec_plan
 
 logger = init_logger(__name__)
@@ -80,8 +86,14 @@ def attach_codec_motion(
 ) -> dict[str, Any]:
     """Read the motion of the sampled frames and store it in `metadata`."""
     frames_indices = metadata.get("frames_indices")
+    decoded = DECODED_MOTION.get()
     if not frames_indices:
         motion = CodecMotion("error", reason="the loader returned no frames_indices")
+    elif decoded is not None and (
+        not decoded.ok or list(decoded.frames_indices) == list(frames_indices)
+    ):
+        # The decoder read the vectors while it decoded these frames.
+        motion = decoded
     else:
         motion = read_motion(
             data,

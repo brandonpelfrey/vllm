@@ -16,7 +16,9 @@ from .base import (
     check_frame_pixel_limit,
 )
 
-VideoDecoderBackend = Literal["opencv", "torchcodec", "pynvvideocodec", "deepstream"]
+VideoDecoderBackend = Literal[
+    "opencv", "torchcodec", "pynvvideocodec", "deepstream", "codec_pyav"
+]
 
 _BACKEND_OPTION_DEFAULTS: dict[str, dict[str, Any]] = {
     "opencv": {},
@@ -34,6 +36,10 @@ _BACKEND_OPTION_DEFAULTS: dict[str, dict[str, Any]] = {
     "deepstream": {
         "pool_size": None,
         "timeout_sec": 120.0,
+    },
+    # Frames and motion vectors from one decode (codec-aware resolution).
+    "codec_pyav": {
+        "codec_workers": 0,
     },
 }
 

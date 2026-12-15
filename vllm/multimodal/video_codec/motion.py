@@ -34,6 +34,7 @@ import os
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -263,24 +264,31 @@ def window_score(
 @dataclass
 class _GroupResult:
     stats: dict[int, npt.NDArray[np.float64] | None]
+    rgb: dict[int, npt.NDArray[np.uint8]]
     height: int
     width: int
     retries: int
 
 
 def _decode_group(
-    data: bytes, job: GroupJob, grid: tuple[int, int], fast: bool
+    data: bytes,
+    job: GroupJob,
+    grid: tuple[int, int],
+    fast: bool,
+    rgb_frames: frozenset[int] = frozenset(),
 ) -> _GroupResult:
-    """Decode one GOP from its keyframe and return the wanted frames' sums."""
+    """Decode one GOP from its keyframe: the wanted frames' motion sums and
+    the RGB pixels of the frames in `rgb_frames`."""
     stats: dict[int, npt.NDArray[np.float64] | None] = {}
+    rgb: dict[int, npt.NDArray[np.uint8]] = {}
     for attempt, seek_pts in enumerate(job.start_pts):
-        stats = {}
+        stats, rgb = {}, {}
         height = width = 0
         with _open(data) as container:
             stream = container.streams.video[0]
             ctx = stream.codec_context
             options = {"flags2": "+export_mvs"}
-            if fast:
+            if fast and not rgb_frames:
                 # The pixels are not used: the deblocking filter does not change
                 # the vectors, so skip it.
                 options["skip_loop_filter"] = "all"
@@ -304,10 +312,12 @@ def _decode_group(
                     stats[i] = unit_stats(
                         motion_vector_array(frame), height, width, *grid
                     )
+                    if i in rgb_frames:
+                        rgb[i] = frame.to_ndarray(format="rgb24")
                 if len(stats) == len(job.want):
                     break
         if len(stats) == len(job.want):
-            return _GroupResult(stats, height, width, attempt)
+            return _GroupResult(stats, rgb, height, width, attempt)
     raise CodecMotionError(
         f"GOP {job.gop}: decoded {len(stats)} of {len(job.want)} wanted frames"
     )
@@ -372,6 +382,69 @@ class CodecMotion:
         return cls(**d)
 
 
+def score_frames(
+    data: bytes,
+    scan: PacketScan,
+    frames_indices: list[int],
+    *,
+    workers: int = DEFAULT_WORKERS,
+    fast: bool = True,
+    keep_rgb: bool = False,
+    grid: tuple[int, int] = GRID,
+) -> tuple[CodecMotion, dict[int, npt.NDArray[np.uint8]]]:
+    """Motion scores of the frames `frames_indices` of a scanned stream and,
+    with `keep_rgb`, their RGB pixels from the same decode (keyed by frame
+    number). Raises `CodecMotionError` when a GOP cannot be decoded."""
+    t0 = time.perf_counter()
+    # A header can announce more frames than there are packets.
+    idx = [min(max(int(i), 0), scan.num_frames - 1) for i in frames_indices]
+    gh, gw = grid
+    windows = sample_windows(idx, scan)
+    jobs = plan_jobs(windows, scan)
+    wanted_rgb = frozenset(idx) if keep_rgb else frozenset()
+
+    def run(job: GroupJob) -> _GroupResult:
+        mine = frozenset(windows[k].sample for k in job.windows) & wanted_rgb
+        return _decode_group(data, job, grid, fast, mine)
+
+    if workers > 1 and len(jobs) > 1:
+        results = list(_get_pool(workers).map(run, jobs))
+    else:
+        results = [run(j) for j in jobs]
+    t_decode = time.perf_counter()
+    scores = np.zeros((len(idx), gh, gw), dtype=np.float32)
+    rgb: dict[int, npt.NDArray[np.uint8]] = {}
+    no_motion = 0
+    for job, res in zip(jobs, results):
+        rgb.update(res.rgb)
+        for k in job.windows:
+            win = windows[k]
+            score = window_score(
+                [res.stats[j] for j in win.frames], res.height, res.width, gh, gw
+            )
+            if score is None:  # an all-intra stretch: scored as intra
+                no_motion += 1
+                score = np.full((gh, gw), INTRA)
+            scores[k] = score
+    t_end = time.perf_counter()
+    motion = CodecMotion(
+        "ok",
+        codec=scan.codec,
+        frames_indices=[int(i) for i in frames_indices],
+        frame_scores=scores,
+        keyframes=scan.keyframe_frames(),
+        num_frames=scan.num_frames,
+        no_motion=no_motion,
+        timing_ms={
+            "decode": (t_decode - t0) * 1e3,
+            "score": (t_end - t_decode) * 1e3,
+            "gop_jobs": float(len(jobs)),
+            "retries": float(sum(r.retries for r in results)),
+        },
+    )
+    return motion, rgb
+
+
 def read_motion(
     data: bytes,
     frames_indices: list[int],
@@ -390,28 +463,21 @@ def read_motion(
         scan = scan_packets(data)
     except Exception as e:  # unreadable container or stream
         return CodecMotion("error", reason=f"packet scan: {e}")
-    t_scan = time.perf_counter()
+    t_scan = (time.perf_counter() - t0) * 1e3
     if scan.codec not in MV_CODECS:
         return CodecMotion(
             "unsupported",
             codec=scan.codec,
             reason=f"{scan.codec} exports no motion vectors",
             num_frames=scan.num_frames,
-            timing_ms={"scan": (t_scan - t0) * 1e3},
+            timing_ms={"scan": t_scan},
         )
     if not frames_indices:
         return CodecMotion("error", codec=scan.codec, reason="no sampled frames")
-    # A header can announce more frames than there are packets.
-    idx = [min(max(int(i), 0), scan.num_frames - 1) for i in frames_indices]
-    gh, gw = grid
-    windows = sample_windows(idx, scan)
-    jobs = plan_jobs(windows, scan)
     try:
-        if workers > 1 and len(jobs) > 1:
-            pool = _get_pool(workers)
-            results = list(pool.map(lambda j: _decode_group(data, j, grid, fast), jobs))
-        else:
-            results = [_decode_group(data, j, grid, fast) for j in jobs]
+        motion, _ = score_frames(
+            data, scan, frames_indices, workers=workers, fast=fast, grid=grid
+        )
     except Exception as e:
         return CodecMotion(
             "error",
@@ -419,36 +485,15 @@ def read_motion(
             reason=f"decode: {e}",
             num_frames=scan.num_frames,
         )
-    t_decode = time.perf_counter()
-    scores = np.zeros((len(idx), gh, gw), dtype=np.float32)
-    no_motion = 0
-    for job, res in zip(jobs, results):
-        for k in job.windows:
-            win = windows[k]
-            score = window_score(
-                [res.stats[j] for j in win.frames], res.height, res.width, gh, gw
-            )
-            if score is None:  # an all-intra stretch: scored as intra
-                no_motion += 1
-                score = np.full((gh, gw), INTRA)
-            scores[k] = score
-    t_end = time.perf_counter()
-    return CodecMotion(
-        "ok",
-        codec=scan.codec,
-        frames_indices=[int(i) for i in frames_indices],
-        frame_scores=scores,
-        keyframes=scan.keyframe_frames(),
-        num_frames=scan.num_frames,
-        no_motion=no_motion,
-        timing_ms={
-            "scan": (t_scan - t0) * 1e3,
-            "decode": (t_decode - t_scan) * 1e3,
-            "score": (t_end - t_decode) * 1e3,
-            "gop_jobs": float(len(jobs)),
-            "retries": float(sum(r.retries for r in results)),
-        },
-    )
+    motion.timing_ms["scan"] = t_scan
+    return motion
+
+
+# Motion that a decoder computed while it decoded the frames (the `codec_pyav`
+# backend); `attach_codec_motion` takes it instead of reading the stream again.
+DECODED_MOTION: ContextVar[CodecMotion | None] = ContextVar(
+    "vllm_codec_decoded_motion", default=None
+)
 
 
 def default_workers() -> int:

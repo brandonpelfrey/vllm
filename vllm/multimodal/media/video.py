@@ -24,6 +24,7 @@ from vllm.utils.sparse_utils import (
 
 from ..video import VIDEO_LOADER_REGISTRY, DecodedFrames
 from ..video_codec import CODEC_KWARG, CodecResolutionConfig, attach_codec_motion
+from ..video_codec.motion import DECODED_MOTION
 from ..video_decoders import (
     SampledFramesCharge,
     charging_sampled_frames,
@@ -160,10 +161,20 @@ class VideoMediaIO(MediaIO[MediaWithBytes[tuple[DecodedFrames, dict[str, Any]]]]
         # Decoders charge the sampled frames before decoding them, so an
         # oversized sample is rejected before its frames are allocated.
         frames_charge = None if budget is None else SampledFramesCharge(budget.charge)
-        with charging_sampled_frames(frames_charge):
-            video = self.video_loader.load_bytes(
-                data, num_frames=self.num_frames, **self.kwargs
-            )
+        decoded_motion = DECODED_MOTION.set(None)
+        try:
+            with charging_sampled_frames(frames_charge):
+                video = self.video_loader.load_bytes(
+                    data, num_frames=self.num_frames, **self.kwargs
+                )
+            if self.codec_config is not None and isinstance(video, tuple):
+                frames, metadata = video
+                video = (
+                    frames,
+                    attach_codec_motion(data, dict(metadata), self.codec_config),
+                )
+        finally:
+            DECODED_MOTION.reset(decoded_motion)
         frames = video[0] if isinstance(video, tuple) else video
         shape = getattr(frames, "shape", None)
         if frames_charge is not None and shape is not None and len(shape) >= 3:
@@ -175,12 +186,6 @@ class VideoMediaIO(MediaIO[MediaWithBytes[tuple[DecodedFrames, dict[str, Any]]]]
             # Charge what the decoder did not charge up front, e.g. a custom
             # loader or frames a loader duplicated after decoding.
             frames_charge(max(0, decoded_bytes - frames_charge.charged_bytes))
-        if self.codec_config is not None and isinstance(video, tuple):
-            frames, metadata = video
-            video = (
-                frames,
-                attach_codec_motion(data, dict(metadata), self.codec_config),
-            )
         return MediaWithBytes(video, data, self._io_config())
 
     def load_base64(
