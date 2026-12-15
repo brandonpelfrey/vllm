@@ -1,0 +1,455 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Motion scores of sampled video frames, read from the compressed stream.
+
+For every sampled frame this module returns a score grid (16 x 16 units over
+the picture) computed from the motion vectors the decoder exports while it
+decodes the frame and the three frames before it. Nothing is re-encoded: a
+format whose decoder exports no motion vectors is reported as unsupported and
+the caller falls back to its default sizes.
+
+Steps:
+
+1. Packet scan: every packet's pts and keyframe flag, without decoding.
+   Frame `i` is the packet with the `i`-th smallest pts (display order,
+   the numbering video loaders use for `frames_indices`).
+2. Windows: a sampled frame is scored from its own vectors and those of the
+   `WINDOW - 1` frames before it. An intra-coded keyframe has no vectors, so
+   the frames after it are read too.
+3. One decode job per group of pictures (GOP) holding the first frame of a
+   window, run on a thread pool. Frames that are neither wanted nor used as a
+   reference are skipped by the decoder.
+4. Per frame and per unit: block-size, motion, skip and intra signals from the
+   vectors; per window they are combined into one score per unit.
+
+The scoring constants follow the reference implementation this was ported
+from (zero-shot codec-aware resolution); see `window_score`.
+"""
+
+from __future__ import annotations
+
+import bisect
+import io
+import os
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+from typing import Any
+
+import numpy as np
+import numpy.typing as npt
+
+# Decoders that export motion vectors through libavcodec's `+export_mvs`.
+# H.265, VP9 and AV1 decoders in FFmpeg do not export them.
+MV_CODECS = frozenset({"h264", "mpeg4", "mpeg2video", "mpeg1video", "h263"})
+GRID = (16, 16)  # units the picture is scored on (rows, columns)
+WINDOW = 4  # frames of motion per sampled frame
+KEYFRAME_RETRY = 8  # earlier keyframes tried when a GOP decode comes up short
+W_SIZE, W_MOTION = 1.0, 1.0  # weights of the block-size and the motion term
+MV_SAT = 256.0  # motion saturates at 256 quarter pixels summed over a window
+SKIP_PEN = 0.1  # a fully skipped unit keeps 10% of its score
+INTRA = 0.3  # score of intra-coded (uncovered) area
+DEFAULT_WORKERS = 8
+
+
+class CodecMotionError(RuntimeError):
+    """The stream breaks an assumption the motion read relies on."""
+
+
+@dataclass(frozen=True)
+class PacketScan:
+    codec: str
+    width: int
+    height: int
+    pts: tuple[int, ...]  # pts of every frame, ascending: frame i <-> pts[i]
+    keyframe_pts: tuple[int, ...]  # pts of every keyframe packet, ascending
+
+    @property
+    def num_frames(self) -> int:
+        return len(self.pts)
+
+    def keyframe_frames(self) -> list[int]:
+        """Frame numbers of the keyframes."""
+        return [bisect.bisect_left(self.pts, k) for k in self.keyframe_pts]
+
+    def gop_of(self, frame: int) -> int:
+        """Number of the GOP holding `frame`: the last keyframe at or before it."""
+        return bisect.bisect_right(self.keyframe_pts, self.pts[frame]) - 1
+
+
+def _open(data: bytes):
+    import av
+
+    return av.open(io.BytesIO(data), mode="r")
+
+
+def scan_packets(data: bytes) -> PacketScan:
+    """Read every video packet's pts and keyframe flag. No decoding."""
+    with _open(data) as container:
+        stream = container.streams.video[0]
+        codec = stream.codec_context.name
+        width, height = stream.codec_context.width, stream.codec_context.height
+        pts: list[int] = []
+        keyframes: list[int] = []
+        for packet in container.demux(stream):
+            if packet.size == 0:  # flush packets carry no frame
+                continue
+            if packet.pts is None or packet.is_discard or packet.is_corrupt:
+                raise CodecMotionError("packet without a usable pts")
+            pts.append(packet.pts)
+            if packet.is_keyframe:
+                keyframes.append(packet.pts)
+    pts.sort()
+    keyframes.sort()
+    if not pts or len(set(pts)) != len(pts):
+        raise CodecMotionError("missing or duplicate pts")
+    if not keyframes or keyframes[0] != pts[0]:
+        raise CodecMotionError("the first frame is not a keyframe")
+    return PacketScan(codec, width, height, tuple(pts), tuple(keyframes))
+
+
+@dataclass(frozen=True)
+class Window:
+    sample: int  # the sampled frame number
+    frames: tuple[int, ...]  # frames whose vectors make up its score
+
+
+@dataclass
+class GroupJob:
+    """One independent decode: a GOP, the frames wanted in it, start points."""
+
+    gop: int
+    want: dict[int, int]  # pts -> frame number, every frame whose vectors count
+    start_pts: list[int]  # keyframe pts to start from, in the order to try
+    windows: list[int] = field(default_factory=list)  # window positions served
+
+
+def sample_windows(
+    indices: list[int], scan: PacketScan, window: int = WINDOW
+) -> list[Window]:
+    """The frames whose motion vectors score each sampled frame."""
+    keyframes = set(scan.keyframe_pts)
+    out = []
+    for i in indices:
+        frames = list(range(max(0, i - window + 1), i + 1))
+        if scan.pts[i] in keyframes:  # an I-frame has no vectors: look ahead
+            frames += list(range(i + 1, min(scan.num_frames, i + window)))
+        out.append(Window(i, tuple(frames)))
+    return out
+
+
+def plan_jobs(windows: list[Window], scan: PacketScan) -> list[GroupJob]:
+    """One decode job per GOP that holds the first frame of a window. A decode
+    that comes up short (broken or open GOP) is retried from up to
+    `KEYFRAME_RETRY` earlier keyframes and finally from the first one."""
+    jobs: dict[int, GroupJob] = {}
+    kf = scan.keyframe_pts
+    for k, win in enumerate(windows):
+        g = scan.gop_of(min(win.frames))
+        if g not in jobs:
+            retry = list(kf[:g][::-1][:KEYFRAME_RETRY])
+            if g > KEYFRAME_RETRY:
+                retry.append(kf[0])
+            jobs[g] = GroupJob(g, {}, [kf[g]] + retry)
+        job = jobs[g]
+        job.windows.append(k)
+        for j in win.frames:
+            job.want[scan.pts[j]] = j
+    return list(jobs.values())
+
+
+def motion_vector_array(frame) -> npt.NDArray[np.int32] | None:
+    """A frame's exported motion vectors as (N, 8) int32, or None.
+
+    Columns: dst_x, dst_y (block centre), w, h, motion_x, motion_y, source,
+    motion_scale.
+    """
+    side = frame.side_data.get("MOTION_VECTORS")
+    if side is None:
+        return None
+    a = side.to_ndarray()
+    if len(a) == 0:
+        return None
+    return np.stack(
+        [
+            a["dst_x"],
+            a["dst_y"],
+            a["w"],
+            a["h"],
+            a["motion_x"],
+            a["motion_y"],
+            a["source"],
+            a["motion_scale"],
+        ],
+        1,
+    ).astype(np.int32)
+
+
+def unit_stats(
+    mv: npt.NDArray[np.int32] | None, height: int, width: int, gh: int, gw: int
+) -> npt.NDArray[np.float64] | None:
+    """Per-unit sums for one frame: (5, gh*gw) rows
+    [area, area*size, area*motion, area*skip, covered area].
+
+    Per block: size = 1 - min(block area, 256) / 256 (small blocks: the encoder
+    needed detail here); motion = vector length in quarter pixels; skip = 1 for
+    a 16 x 16 block with zero motion. A block belongs to the unit holding its
+    centre. A block listed twice (bi-prediction) counts its area once in the
+    coverage row."""
+    if mv is None:
+        return None
+    n = gh * gw
+    w, h = mv[:, 2], mv[:, 3]
+    area = (w * h).astype(np.float64)
+    cx = np.clip(mv[:, 0], 0, width - 1)
+    cy = np.clip(mv[:, 1], 0, height - 1)
+    unit = np.minimum(cy * gh // height, gh - 1) * gw + np.minimum(
+        cx * gw // width, gw - 1
+    )
+    motion = np.hypot(mv[:, 4].astype(np.float64), mv[:, 5].astype(np.float64)) * (
+        4.0 / np.maximum(mv[:, 7], 1)
+    )
+    size = 1.0 - np.minimum(area, 256.0) / 256.0
+    skip = ((w == 16) & (h == 16) & (motion == 0)).astype(np.float64)
+    position = cy.astype(np.int64) * 65536 + cx
+    _, which, entries = np.unique(position, return_inverse=True, return_counts=True)
+
+    def per_unit(values: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]:
+        return np.bincount(unit, weights=values, minlength=n)
+
+    return np.stack(
+        [
+            per_unit(area),
+            per_unit(area * size),
+            per_unit(area * motion),
+            per_unit(area * skip),
+            per_unit(area / entries[which]),
+        ]
+    )
+
+
+def window_score(
+    stats: list[npt.NDArray[np.float64] | None],
+    height: int,
+    width: int,
+    gh: int,
+    gw: int,
+) -> npt.NDArray[np.float64] | None:
+    """Per-frame sums of one window -> a (gh, gw) score grid, or None when no
+    frame of the window has vectors.
+
+        size_u   = mean over frames of the area-weighted block-size term
+        motion_u = min(sum over frames of the area-weighted |mv| / MV_SAT, 1)
+        skip_u   = min over frames of the skipped-area fraction
+        intra_u  = mean over frames of the uncovered-area fraction
+        score_u  = (1 - intra_u) * (size_u + motion_u)
+                   * (1 - skip_u * (1 - SKIP_PEN)) + intra_u * INTRA
+    """
+    st = [s for s in stats if s is not None]
+    if not st:
+        return None
+    S = np.stack(st)  # (frames, 5, units)
+    A = np.maximum(S[:, 0], 1e-9)
+    size = (S[:, 1] / A).mean(0)
+    motion = np.minimum((S[:, 2] / A).sum(0) / MV_SAT, 1.0)
+    skipped = (S[:, 3] / A).min(0)
+    unit_area = (height / gh) * (width / gw)
+    intra = np.clip(1.0 - S[:, 4] / unit_area, 0.0, 1.0).mean(0)
+    score = (W_SIZE * size + W_MOTION * motion) * (1.0 - skipped * (1.0 - SKIP_PEN))
+    return ((1.0 - intra) * score + intra * INTRA).reshape(gh, gw)
+
+
+@dataclass
+class _GroupResult:
+    stats: dict[int, npt.NDArray[np.float64] | None]
+    height: int
+    width: int
+    retries: int
+
+
+def _decode_group(
+    data: bytes, job: GroupJob, grid: tuple[int, int], fast: bool
+) -> _GroupResult:
+    """Decode one GOP from its keyframe and return the wanted frames' sums."""
+    stats: dict[int, npt.NDArray[np.float64] | None] = {}
+    for attempt, seek_pts in enumerate(job.start_pts):
+        stats = {}
+        height = width = 0
+        with _open(data) as container:
+            stream = container.streams.video[0]
+            ctx = stream.codec_context
+            options = {"flags2": "+export_mvs"}
+            if fast:
+                # The pixels are not used: the deblocking filter does not change
+                # the vectors, so skip it.
+                options["skip_loop_filter"] = "all"
+            ctx.options = options
+            ctx.thread_count = 1
+            container.seek(seek_pts, stream=stream, backward=True, any_frame=False)
+            for packet in container.demux(stream):
+                # Decode wanted frames fully; skip other frames nobody predicts
+                # from.
+                ctx.skip_frame = (
+                    "DEFAULT"
+                    if (packet.pts in job.want or packet.size == 0)
+                    else "NONREF"
+                )
+                for frame in packet.decode():
+                    i = job.want.get(frame.pts)
+                    if i is None or i in stats:
+                        continue
+                    if not height:
+                        height, width = frame.height, frame.width
+                    stats[i] = unit_stats(
+                        motion_vector_array(frame), height, width, *grid
+                    )
+                if len(stats) == len(job.want):
+                    break
+        if len(stats) == len(job.want):
+            return _GroupResult(stats, height, width, attempt)
+    raise CodecMotionError(
+        f"GOP {job.gop}: decoded {len(stats)} of {len(job.want)} wanted frames"
+    )
+
+
+_POOL: ThreadPoolExecutor | None = None
+_POOL_WORKERS = 0
+_POOL_LOCK = threading.Lock()
+
+
+def _get_pool(workers: int) -> ThreadPoolExecutor:
+    global _POOL, _POOL_WORKERS
+    with _POOL_LOCK:
+        if _POOL is None or workers != _POOL_WORKERS:
+            if _POOL is not None:
+                _POOL.shutdown(wait=False)
+            _POOL = ThreadPoolExecutor(
+                max_workers=workers, thread_name_prefix="vllm-codec-motion"
+            )
+            _POOL_WORKERS = workers
+        return _POOL
+
+
+@dataclass
+class CodecMotion:
+    """Motion information of the sampled frames of one video.
+
+    `frame_scores[k]` is the (16, 16) score grid of the frame
+    `frames_indices[k]`. `keyframes` are the frame numbers of the stream's
+    keyframes (scene cuts are read from their spacing).
+    """
+
+    status: str  # "ok" | "unsupported" | "error"
+    codec: str = ""
+    frames_indices: list[int] = field(default_factory=list)
+    frame_scores: npt.NDArray[np.float32] | None = None
+    keyframes: list[int] = field(default_factory=list)
+    num_frames: int = 0
+    no_motion: int = 0
+    reason: str = ""
+    timing_ms: dict[str, float] = field(default_factory=dict)
+
+    @property
+    def ok(self) -> bool:
+        return self.status == "ok" and self.frame_scores is not None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "status": self.status,
+            "codec": self.codec,
+            "frames_indices": list(self.frames_indices),
+            "frame_scores": self.frame_scores,
+            "keyframes": list(self.keyframes),
+            "num_frames": self.num_frames,
+            "no_motion": self.no_motion,
+            "reason": self.reason,
+            "timing_ms": dict(self.timing_ms),
+        }
+
+    @classmethod
+    def from_dict(cls, d: dict[str, Any]) -> CodecMotion:
+        return cls(**d)
+
+
+def read_motion(
+    data: bytes,
+    frames_indices: list[int],
+    *,
+    workers: int = DEFAULT_WORKERS,
+    fast: bool = True,
+    grid: tuple[int, int] = GRID,
+) -> CodecMotion:
+    """Motion score grids of the frames `frames_indices` of the encoded video.
+
+    Never raises for a stream it cannot read: the result's `status` says why
+    and the caller keeps its default frame sizes.
+    """
+    t0 = time.perf_counter()
+    try:
+        scan = scan_packets(data)
+    except Exception as e:  # unreadable container or stream
+        return CodecMotion("error", reason=f"packet scan: {e}")
+    t_scan = time.perf_counter()
+    if scan.codec not in MV_CODECS:
+        return CodecMotion(
+            "unsupported",
+            codec=scan.codec,
+            reason=f"{scan.codec} exports no motion vectors",
+            num_frames=scan.num_frames,
+            timing_ms={"scan": (t_scan - t0) * 1e3},
+        )
+    if not frames_indices:
+        return CodecMotion("error", codec=scan.codec, reason="no sampled frames")
+    # A header can announce more frames than there are packets.
+    idx = [min(max(int(i), 0), scan.num_frames - 1) for i in frames_indices]
+    gh, gw = grid
+    windows = sample_windows(idx, scan)
+    jobs = plan_jobs(windows, scan)
+    try:
+        if workers > 1 and len(jobs) > 1:
+            pool = _get_pool(workers)
+            results = list(pool.map(lambda j: _decode_group(data, j, grid, fast), jobs))
+        else:
+            results = [_decode_group(data, j, grid, fast) for j in jobs]
+    except Exception as e:
+        return CodecMotion(
+            "error",
+            codec=scan.codec,
+            reason=f"decode: {e}",
+            num_frames=scan.num_frames,
+        )
+    t_decode = time.perf_counter()
+    scores = np.zeros((len(idx), gh, gw), dtype=np.float32)
+    no_motion = 0
+    for job, res in zip(jobs, results):
+        for k in job.windows:
+            win = windows[k]
+            score = window_score(
+                [res.stats[j] for j in win.frames], res.height, res.width, gh, gw
+            )
+            if score is None:  # an all-intra stretch: scored as intra
+                no_motion += 1
+                score = np.full((gh, gw), INTRA)
+            scores[k] = score
+    t_end = time.perf_counter()
+    return CodecMotion(
+        "ok",
+        codec=scan.codec,
+        frames_indices=[int(i) for i in frames_indices],
+        frame_scores=scores,
+        keyframes=scan.keyframe_frames(),
+        num_frames=scan.num_frames,
+        no_motion=no_motion,
+        timing_ms={
+            "scan": (t_scan - t0) * 1e3,
+            "decode": (t_decode - t_scan) * 1e3,
+            "score": (t_end - t_decode) * 1e3,
+            "gop_jobs": float(len(jobs)),
+            "retries": float(sum(r.retries for r in results)),
+        },
+    )
+
+
+def default_workers() -> int:
+    return max(1, min(DEFAULT_WORKERS, os.cpu_count() or 1))

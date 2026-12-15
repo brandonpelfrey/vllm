@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import dataclasses
 import math
 from functools import partial
 from io import BytesIO
@@ -22,6 +23,7 @@ from vllm.utils.sparse_utils import (
 )
 
 from ..video import VIDEO_LOADER_REGISTRY, DecodedFrames
+from ..video_codec import CODEC_KWARG, CodecResolutionConfig, attach_codec_motion
 from ..video_decoders import (
     SampledFramesCharge,
     charging_sampled_frames,
@@ -128,6 +130,9 @@ class VideoMediaIO(MediaIO[MediaWithBytes[tuple[DecodedFrames, dict[str, Any]]]]
         video_loader_backend = (
             kwargs.pop("video_backend", None) or envs.VLLM_VIDEO_LOADER_BACKEND
         )
+        # Codec-aware resolution reads the motion vectors of the sampled
+        # frames after any loader; it is not a loader option.
+        self.codec_config = CodecResolutionConfig.parse(kwargs.pop(CODEC_KWARG, None))
         self.kwargs = kwargs
         self.video_loader_backend = video_loader_backend
         self.video_loader = VIDEO_LOADER_REGISTRY.load(video_loader_backend)
@@ -142,6 +147,8 @@ class VideoMediaIO(MediaIO[MediaWithBytes[tuple[DecodedFrames, dict[str, Any]]]]
         }
         if self.kwargs:
             config["video_kwargs"] = dict(self.kwargs)
+        if self.codec_config is not None:
+            config[CODEC_KWARG] = dataclasses.asdict(self.codec_config)
         if image_io_config is not None:
             config["image_io"] = image_io_config
         return config
@@ -168,6 +175,12 @@ class VideoMediaIO(MediaIO[MediaWithBytes[tuple[DecodedFrames, dict[str, Any]]]]
             # Charge what the decoder did not charge up front, e.g. a custom
             # loader or frames a loader duplicated after decoding.
             frames_charge(max(0, decoded_bytes - frames_charge.charged_bytes))
+        if self.codec_config is not None and isinstance(video, tuple):
+            frames, metadata = video
+            video = (
+                frames,
+                attach_codec_motion(data, dict(metadata), self.codec_config),
+            )
         return MediaWithBytes(video, data, self._io_config())
 
     def load_base64(
