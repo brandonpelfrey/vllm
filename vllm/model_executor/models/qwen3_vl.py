@@ -111,6 +111,16 @@ from vllm.multimodal.processing.context import (
     validate_video_preprocessing_budget,
 )
 from vllm.multimodal.processing.video_kwargs import QWEN3_VL_PER_VIDEO_KWARGS
+from vllm.multimodal.video_codec import (
+    SizeOption,
+    codec_plan,
+    get_codec_motion,
+    strip_codec_metadata,
+)
+from vllm.multimodal.video_codec.evs import (
+    retained_tokens_count,
+    variable_retention_mask,
+)
 from vllm.multimodal.video_prune.evs import (
     compute_mrope_for_media,
     compute_retained_tokens_count,
@@ -1239,6 +1249,86 @@ def _get_capped_video_max_pixels(
     return pixels_per_frame * num_frames
 
 
+def _codec_dense_video_hw(
+    video_processor: Qwen3VLVideoProcessor,
+    video_kwargs: Mapping[str, object],
+    num_frames: int,
+    height: int,
+    width: int,
+) -> tuple[int, int]:
+    """The (height, width) HF's `Qwen3VLVideoProcessor.resize` gives a video."""
+    kw = video_processor._merge_and_standardize_kwargs(
+        **{
+            k: v
+            for k, v in video_kwargs.items()
+            if k
+            in (
+                "size",
+                "patch_size",
+                "merge_size",
+                "temporal_patch_size",
+                "cap_pixels_per_frame",
+                "max_video_tokens",
+            )
+        }
+    )
+    size = kw["size"]
+    min_pixels, max_pixels = size["shortest_edge"], size["longest_edge"]
+    factor = kw["patch_size"] * kw["merge_size"]
+    if kw.get("cap_pixels_per_frame"):
+        max_video_tokens = kw.get("max_video_tokens")
+        if max_video_tokens is None:
+            max_video_tokens = video_processor.max_video_tokens
+        frame_cap = max_video_tokens * factor * factor
+        per_frame = max(
+            min(frame_cap, max_pixels // num_frames), int(min_pixels * 1.05)
+        )
+        max_pixels = per_frame * num_frames
+    return video_smart_resize(
+        num_frames,
+        height,
+        width,
+        temporal_factor=kw["temporal_patch_size"],
+        factor=factor,
+        min_pixels=min_pixels,
+        max_pixels=max_pixels,
+    )
+
+
+def _codec_size_options(height: int, width: int, factor: int) -> list[SizeOption]:
+    """Tubelet sizes for codec-aware resolution: the dense (height, width) and
+    smaller ones with the aspect ratio kept, on the `factor` grid, ordered by
+    tokens (dense last)."""
+    seen: dict[tuple[int, int], None] = {}
+    for k in range(400, 0, -1):
+        s = k / 400
+        h = max(factor, round(height * s / factor) * factor)
+        w = max(factor, round(width * s / factor) * factor)
+        seen.setdefault((min(h, height), min(w, width)), None)
+    options = [SizeOption(h, w, (h // factor) * (w // factor)) for h, w in seen]
+    options.sort(key=lambda o: (o.tokens, o.height * o.width))
+    dense = SizeOption(height, width, (height // factor) * (width // factor))
+    options = [o for o in options if o != dense] + [dense]
+    return options
+
+
+def _split_list(values: list[int], sizes: list[int]) -> list[list[int]]:
+    out, k = [], 0
+    for n in sizes:
+        out.append(values[k : k + n])
+        k += n
+    return out
+
+
+def _codec_tubelet_hw(out_item: Any) -> torch.Tensor | None:
+    """Per-tubelet (h, w) patch grid of a codec-planned video item, or None."""
+    if "video_tubelet_hw" not in out_item:
+        return None
+    hw = out_item["video_tubelet_hw"].data
+    assert isinstance(hw, torch.Tensor)
+    return hw.reshape(-1, 2)
+
+
 class Qwen3VLDummyInputsBuilder(BaseDummyInputsBuilder[Qwen3VLProcessingInfo]):
     def get_dummy_text(self, mm_counts: Mapping[str, int]) -> str:
         num_images = mm_counts.get("image", 0)
@@ -1496,9 +1586,12 @@ class Qwen3VLMultiModalProcessor(BaseMultiModalProcessor[Qwen3VLProcessingInfo])
             pixel_values_videos_lst = []
             timestamps_per_video = []
             video_tensor_bytes = 0
+            codec_rows: dict[int, torch.Tensor] = {}
 
             for item_idx, item in enumerate(videos):
                 video_array, metadata = item
+                codec = get_codec_motion(metadata)
+                metadata = strip_codec_metadata(metadata)
 
                 # NOTE: @JJJYmmm new attr metadata.frames_indices indicates
                 # the sampled frames indices of pre-sampled videos, which is
@@ -1589,11 +1682,23 @@ class Qwen3VLMultiModalProcessor(BaseMultiModalProcessor[Qwen3VLProcessingInfo])
                 )
                 timestamps_per_video.append(timestamps)
 
-                video_outputs = self.info.ctx.call_hf_processor(
-                    hf_processor,
-                    dict(text=self._get_hf_mm_text({"video": 1}), **video_mm_data),
-                    video_mm_kwargs,
-                )
+                if codec is not None and not video_kwargs["do_sample_frames"]:
+                    video_outputs = self._process_codec_video(
+                        video_array,
+                        codec,
+                        video_processor,
+                        video_kwargs,
+                        patch_size=patch_size,
+                        merge_size=merge_size,
+                        temporal_patch_size=temporal_patch_size,
+                    )
+                    codec_rows[item_idx] = video_outputs.pop("video_tubelet_hw")
+                else:
+                    video_outputs = self.info.ctx.call_hf_processor(
+                        hf_processor,
+                        dict(text=self._get_hf_mm_text({"video": 1}), **video_mm_data),
+                        video_mm_kwargs,
+                    )
 
                 video_pixels = video_outputs["pixel_values_videos"]
                 # Reserve the concatenated tensor while the inputs are live.
@@ -1608,6 +1713,18 @@ class Qwen3VLMultiModalProcessor(BaseMultiModalProcessor[Qwen3VLProcessingInfo])
                 video_grid_thw=torch.cat(video_grid_thw_lst),
                 timestamps=timestamps_per_video,
             )
+            if codec_rows:
+                # One (h, w) row per tubelet for every video of the request;
+                # videos at their default size repeat their grid.
+                rows = []
+                for i, grid in enumerate(video_grid_thw_lst):
+                    t, h, w = grid.reshape(3).tolist()
+                    rows.append(
+                        codec_rows[i]
+                        if i in codec_rows
+                        else torch.tensor([[h, w]] * t, dtype=torch.long)
+                    )
+                video_outputs["video_tubelet_hw"] = torch.cat(rows)
         else:
             video_outputs = dict()
 
@@ -1641,14 +1758,144 @@ class Qwen3VLMultiModalProcessor(BaseMultiModalProcessor[Qwen3VLProcessingInfo])
             hf_data, hf_kwargs, passthrough_data, processed_data
         )
 
+    def _process_codec_video(
+        self,
+        video_array: Any,
+        codec: tuple[Any, float, int],
+        video_processor: Qwen3VLVideoProcessor,
+        video_kwargs: Mapping[str, object],
+        *,
+        patch_size: int,
+        merge_size: int,
+        temporal_patch_size: int,
+    ) -> dict[str, torch.Tensor]:
+        """Codec-aware resolution: every tubelet at its own planned size.
+
+        The tubelets of one size are resized together, exactly as HF's video
+        processor resizes a whole video, then patchified by HF with
+        `do_resize=False`. Returns `pixel_values_videos` in tubelet order, the
+        dense `video_grid_thw` (1, 3) and `video_tubelet_hw` (tubelets, 2)."""
+        from transformers.image_processing_backends import TorchvisionBackend
+        from transformers.image_utils import SizeDict
+
+        motion, keep, keyframe_every = codec
+        frames = (
+            video_array
+            if isinstance(video_array, torch.Tensor)
+            else torch.from_numpy(np.ascontiguousarray(video_array))
+        )
+        num_frames, height, width = (int(x) for x in frames.shape[:3])
+        factor = patch_size * merge_size
+        dense_h, dense_w = _codec_dense_video_hw(
+            video_processor, video_kwargs, num_frames, height, width
+        )
+        options = _codec_size_options(dense_h, dense_w, factor)
+        plan = codec_plan(
+            motion.frame_scores,
+            motion.frames_indices,
+            motion.keyframes,
+            options,
+            keep,
+            tubelet=temporal_patch_size,
+            keyframe_every=keyframe_every,
+        )
+        # Pad to whole tubelets by repeating the last frame, as HF does.
+        if pad := -num_frames % temporal_patch_size:
+            frames = torch.cat([frames, frames[-1:].expand(pad, -1, -1, -1)])
+        tubelets = frames.shape[0] // temporal_patch_size
+        assert tubelets == len(plan.sizes), (tubelets, len(plan.sizes))
+        frames = frames.permute(0, 3, 1, 2)  # (frames, C, H, W)
+
+        resample = video_kwargs.get("resample", video_processor.resample)
+        call_kwargs = {
+            k: v
+            for k, v in video_kwargs.items()
+            if k
+            in (
+                "do_rescale",
+                "rescale_factor",
+                "do_normalize",
+                "image_mean",
+                "image_std",
+                "do_convert_rgb",
+                "patch_size",
+                "merge_size",
+                "temporal_patch_size",
+            )
+        }
+        groups: dict[tuple[int, int], list[int]] = {}
+        for g, size in enumerate(plan.sizes):
+            groups.setdefault((size.height, size.width), []).append(g)
+        per_tubelet: list[torch.Tensor | None] = [None] * tubelets
+        for (h, w), members in groups.items():
+            index = torch.tensor(
+                [
+                    g * temporal_patch_size + j
+                    for g in members
+                    for j in range(temporal_patch_size)
+                ]
+            )
+            clip = frames.index_select(0, index.to(frames.device))
+            if (h, w) != (height, width):
+                clip = TorchvisionBackend.resize(
+                    video_processor,
+                    image=clip,
+                    size=SizeDict(height=h, width=w),
+                    resample=resample,
+                )
+            out = video_processor(
+                videos=[clip.permute(0, 2, 3, 1)],
+                do_resize=False,
+                do_sample_frames=False,
+                return_tensors="pt",
+                **call_kwargs,
+            )
+            patches = out["pixel_values_videos"]
+            n = (h // patch_size) * (w // patch_size)
+            assert patches.shape[0] == n * len(members), (patches.shape, n)
+            for k, g in enumerate(members):
+                per_tubelet[g] = patches[k * n : (k + 1) * n]
+
+        tubelet_hw = torch.tensor(
+            [[s.height // patch_size, s.width // patch_size] for s in plan.sizes],
+            dtype=torch.long,
+        )
+        logger.debug("codec_resolution plan: %s", plan.facts)
+        return {
+            "pixel_values_videos": torch.cat(per_tubelet),  # type: ignore[arg-type]
+            "video_grid_thw": torch.tensor(
+                [[tubelets, dense_h // patch_size, dense_w // patch_size]]
+            ),
+            "video_tubelet_hw": tubelet_hw,
+        }
+
     def _get_mm_fields_config(
         self,
         hf_inputs: BatchFeature,
         hf_processor_mm_kwargs: Mapping[str, object],
     ) -> Mapping[str, MultiModalFieldConfig]:
-        return _create_qwen2vl_field_factory(
-            self.info.get_hf_config().vision_config.spatial_merge_size
-        )(hf_inputs)
+        merge_size = self.info.get_hf_config().vision_config.spatial_merge_size
+        fields = dict(_create_qwen2vl_field_factory(merge_size)(hf_inputs))
+        tubelet_hw = hf_inputs.get("video_tubelet_hw")
+        if tubelet_hw is not None:
+            # Codec-aware resolution: one (h, w) row per tubelet; a video's
+            # patches are the sum over its rows.
+            video_grid_thw = hf_inputs["video_grid_thw"]
+            tubelets = video_grid_thw[:, 0]
+            row_patches = tubelet_hw.prod(-1)
+            patch_sizes = torch.stack(
+                [part.sum() for part in row_patches.split(tubelets.tolist())]
+            )
+            fields["pixel_values_videos"] = MultiModalFieldConfig.flat_from_sizes(
+                "video", patch_sizes
+            )
+            fields["video_embeds"] = MultiModalFieldConfig.flat_from_sizes(
+                "video", patch_sizes // merge_size // merge_size
+            )
+            fields["video_tubelet_hw"] = MultiModalFieldConfig.flat_from_sizes(
+                "video", tubelets, keep_on_cpu=True
+            )
+        return fields
 
     def _get_prompt_updates(
         self,
@@ -1690,9 +1937,25 @@ class Qwen3VLMultiModalProcessor(BaseMultiModalProcessor[Qwen3VLProcessingInfo])
             # Compute tokens per frame, with EVS / VidCom2 support
             num_frames = int(grid_thw[0])
             tokens_per_frame_base = int(grid_thw[1:].prod()) // merge_length
+            tubelet_hw = _codec_tubelet_hw(out_item)
 
             pruning_spec = self.info.ctx.get_mm_config().get_video_pruning_spec()
-            if pruning_spec is not None:
+            if tubelet_hw is not None:
+                # Codec-aware resolution: every tubelet has its own grid.
+                codec_tokens = (tubelet_hw.prod(-1) // merge_length).tolist()
+                if pruning_spec is None:
+                    tokens_per_frame = codec_tokens
+                    select_token_id = True
+                else:
+                    method, prune_q = pruning_spec
+                    if method == "vidcom2":
+                        raise ValueError(
+                            "codec_resolution does not support VidCom2 pruning"
+                        )
+                    num_tokens = retained_tokens_count(codec_tokens, prune_q)
+                    tokens_per_frame = [num_tokens] + [0] * (num_frames - 1)
+                    select_token_id = False
+            elif pruning_spec is not None:
                 method, prune_q = pruning_spec
                 count_fn = (
                     vidcom2_compute_retained_tokens_count
@@ -2191,6 +2454,14 @@ class Qwen3VLForConditionalGeneration(
             max_frames_per_video=max_frames,
         )
 
+    def get_encoder_cudagraph_item_specs(self, mm_kwargs: dict[str, Any]):
+        if "video_tubelet_hw" in mm_kwargs:
+            raise ValueError(
+                "codec_resolution videos are not supported with the encoder "
+                "CUDA graph (compilation_config.cudagraph_mm_encoder)"
+            )
+        return super().get_encoder_cudagraph_item_specs(mm_kwargs)
+
     def get_max_frames_per_video(self) -> int:
         mm_registry = MULTIMODAL_REGISTRY
         info = mm_registry.get_processing_info(self.model_config)
@@ -2233,17 +2504,27 @@ class Qwen3VLForConditionalGeneration(
         video_grid_thw = kwargs.pop("video_grid_thw", None)
         second_per_grid_ts = kwargs.pop("second_per_grid_ts", None)
         timestamps = kwargs.pop("timestamps", None)
+        video_tubelet_hw = kwargs.pop("video_tubelet_hw", None)
 
         if pixel_values_videos is None and video_embeds is None:
             return None
 
         if pixel_values_videos is not None:
+            extra = {}
+            if video_tubelet_hw is not None:
+                if isinstance(video_tubelet_hw, (list, tuple)):
+                    video_tubelet_hw = torch.cat(
+                        [torch.as_tensor(x).reshape(-1, 2) for x in video_tubelet_hw]
+                    )
+                assert isinstance(video_tubelet_hw, torch.Tensor)
+                extra["video_tubelet_hw"] = video_tubelet_hw.reshape(-1, 2).long()
             return Qwen2_5_VLVideoPixelInputs(
                 type="pixel_values_videos",
                 pixel_values_videos=pixel_values_videos,
                 video_grid_thw=video_grid_thw,
                 second_per_grid_ts=second_per_grid_ts,
                 timestamps=timestamps,
+                **extra,
             )
 
         else:
@@ -2282,6 +2563,10 @@ class Qwen3VLForConditionalGeneration(
         grid_thw = video_input["video_grid_thw"]
         assert grid_thw.ndim == 2
 
+        tubelet_hw = video_input.get("video_tubelet_hw")
+        if tubelet_hw is not None and video_input["type"] != "video_embeds":
+            return self._process_codec_video_input(video_input, grid_thw, tubelet_hw)
+
         if video_input["type"] == "video_embeds":
             video_embeds = video_input["video_embeds"].type(self.visual.dtype)
         else:
@@ -2298,6 +2583,34 @@ class Qwen3VLForConditionalGeneration(
         merge_size = self.visual.spatial_merge_size
         sizes = (grid_thw.prod(-1) // merge_size // merge_size).tolist()
         return video_embeds.split(sizes)
+
+    def _process_codec_video_input(
+        self,
+        video_input: Qwen2_5_VLVideoInputs,
+        grid_thw: torch.Tensor,
+        tubelet_hw: torch.Tensor,
+    ) -> tuple[torch.Tensor, ...]:
+        """Codec-aware resolution: every tubelet is its own (1, h, w) item of
+        the vision tower (the tower attends within a frame group anyway)."""
+        tubelets = grid_thw[:, 0].tolist()
+        rows = torch.cat(
+            [torch.ones_like(tubelet_hw[:, :1]), tubelet_hw.to(grid_thw.dtype)], 1
+        ).to(grid_thw.device)
+        pixel_values_videos = video_input["pixel_values_videos"]
+        merge_size = self.visual.spatial_merge_size
+        row_tokens = (rows.prod(-1) // merge_size // merge_size).tolist()
+        if self.use_data_parallel:
+            per_row = run_dp_sharded_mrope_vision_model(
+                self.visual, pixel_values_videos, rows.tolist(), rope_type="rope_3d"
+            )
+            out, k = [], 0
+            for t in tubelets:
+                out.append(torch.cat(per_row[k : k + t]))
+                k += t
+            return tuple(out)
+        video_embeds = self.visual(pixel_values_videos, grid_thw=rows)
+        per_video = [sum(part) for part in _split_list(row_tokens, tubelets)]
+        return video_embeds.split(per_video)
 
     def _postprocess_image_embeds_evs(
         self,
@@ -2365,6 +2678,15 @@ class Qwen3VLForConditionalGeneration(
         grid_thw_list = grid_thw.tolist()
         merge_size = self.visual.spatial_merge_size
 
+        tubelet_hw = video_input.get("video_tubelet_hw")
+        tubelet_grids: list[list[tuple[int, int]] | None] = [None] * len(grid_thw_list)
+        if tubelet_hw is not None:
+            hw_list = [tuple(r) for r in tubelet_hw.tolist()]
+            k = 0
+            for i, (t, _, _) in enumerate(grid_thw_list):
+                tubelet_grids[i] = hw_list[k : k + t]
+                k += t
+
         # Apply EVS to each video.
         video_embeds_out = []
         assert video_input.timestamps is not None
@@ -2374,7 +2696,25 @@ class Qwen3VLForConditionalGeneration(
             num_frames = len(timestamps)
 
             t, h, w = size
-            if self.is_multimodal_pruning_enabled:
+            grids = tubelet_grids[video_idx]
+            if grids is not None:
+                # Codec-aware resolution: tubelets of different sizes.
+                llm_grids = [(gh // merge_size, gw // merge_size) for gh, gw in grids]
+                if self.is_multimodal_pruning_enabled:
+                    assert self.video_pruning_rate is not None
+                    if self.video_pruning_method == "vidcom2":
+                        raise ValueError(
+                            "codec_resolution does not support VidCom2 pruning"
+                        )
+                    with gpu_sync_allowed():
+                        retention_mask, num_tokens_per_frame = variable_retention_mask(
+                            emb, llm_grids, self.video_pruning_rate
+                        )
+                        emb = emb[retention_mask]
+                else:
+                    num_tokens_per_frame = [gh * gw for gh, gw in llm_grids]
+                    retention_mask = None
+            elif self.is_multimodal_pruning_enabled:
                 assert self.video_pruning_rate is not None
                 # Compute the retention mask for each video (EVS or VidCom2).
                 if self.video_pruning_method == "vidcom2":
@@ -2415,6 +2755,7 @@ class Qwen3VLForConditionalGeneration(
                     timestamps=timestamps,
                     video_grid_thw=size,
                     retention_mask=retention_mask,
+                    tubelet_grids=grids,
                 )
 
             video_embeds_out.append(emb)
@@ -2428,6 +2769,7 @@ class Qwen3VLForConditionalGeneration(
         timestamps: list[float],
         video_grid_thw: list[int],
         retention_mask: torch.Tensor,
+        tubelet_grids: list[tuple[int, int]] | None = None,
     ) -> torch.Tensor:
         """Create final embeddings that combine video embeddings with
         text embeddings of indicator tokens.
@@ -2502,6 +2844,7 @@ class Qwen3VLForConditionalGeneration(
                 is_video_embed=is_video_embed,
                 is_vision_start=is_vision_start,
                 retention_mask=retention_mask,
+                tubelet_grids=tubelet_grids,
             )
             to_concat.append(expanded_positions)
 
@@ -2519,6 +2862,7 @@ class Qwen3VLForConditionalGeneration(
         is_video_embed,
         is_vision_start,
         retention_mask,
+        tubelet_grids=None,
     ):
         embed_token_id = _cached_tensor(self.config.video_token_id, device=device)
 
@@ -2539,8 +2883,14 @@ class Qwen3VLForConditionalGeneration(
         _, h, w = video_grid_thw
         merge_size = self.visual.spatial_merge_size
         num_frames = len(num_tokens_per_frame)
+        if tubelet_grids is None:
+            unpruned_tokens = [(h // merge_size) * (w // merge_size)] * num_frames
+        else:
+            unpruned_tokens = [
+                (gh // merge_size) * (gw // merge_size) for gh, gw in tubelet_grids
+            ]
         unpruned_token_ids = Qwen3VLMultiModalProcessor.get_video_repl(
-            tokens_per_frame=[(h // merge_size) * (w // merge_size)] * num_frames,
+            tokens_per_frame=unpruned_tokens,
             tokenizer=self._tokenizer,
             timestamps=timestamps,
             vision_start_token_id=self.config.vision_start_token_id,
@@ -2548,15 +2898,19 @@ class Qwen3VLForConditionalGeneration(
             video_token_id=self.config.video_token_id,
         ).full
         unpruned_token_ids_tensor = torch.tensor(unpruned_token_ids, device=device)
-        mm_feature = MultiModalFeatureSpec(
-            data=MultiModalKwargsItem(
-                {
-                    "video_grid_thw": MultiModalFieldElem(
-                        data=torch.tensor(video_grid_thw),
-                        field=MultiModalFieldConfig.batched("video").field,
-                    ),
-                }
+        feature_data = {
+            "video_grid_thw": MultiModalFieldElem(
+                data=torch.tensor(video_grid_thw),
+                field=MultiModalFieldConfig.batched("video").field,
             ),
+        }
+        if tubelet_grids is not None:
+            feature_data["video_tubelet_hw"] = MultiModalFieldElem(
+                data=torch.tensor(tubelet_grids, dtype=torch.long),
+                field=MultiModalFieldConfig.batched("video").field,
+            )
+        mm_feature = MultiModalFeatureSpec(
+            data=MultiModalKwargsItem(feature_data),
             modality="video",
             identifier="DUMMY",
             mm_position=PlaceholderRange(offset=0, length=len(unpruned_token_ids)),
@@ -2645,10 +2999,16 @@ class Qwen3VLForConditionalGeneration(
                 grid = data["video_grid_thw"].data
                 assert isinstance(grid, torch.Tensor)
                 t, h, w = grid.tolist()
-                llm_grid_h = h // spatial_merge_size
-                llm_grid_w = w // spatial_merge_size
+                tubelet_hw = _codec_tubelet_hw(data)
+                tubelet_grids = (
+                    [(h, w)] * t
+                    if tubelet_hw is None
+                    else [tuple(row) for row in tubelet_hw.tolist()]
+                )
 
-                for _ in range(t):
+                for h, w in tubelet_grids:
+                    llm_grid_h = h // spatial_merge_size
+                    llm_grid_w = w // spatial_merge_size
                     # When EVS is enabled, some frames may have 0 video tokens in the
                     # placeholder. We use `vision_start_token_id` to locate each frame
                     # since it is always present for every frame.
