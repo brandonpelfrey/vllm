@@ -49,6 +49,7 @@ from vllm.multimodal.video_decoders.pynvvideocodec import (
     _get_decoder_caps,
     _pynv_decoder_pool,
     _sample_nearest_keyframes,
+    _sample_partial_keyframes,
 )
 from vllm.platforms import current_platform
 from vllm.transformers_utils.processor import get_video_processor_cls_name_from_config
@@ -266,6 +267,21 @@ def test_video_backend_rejects_options_for_another_decoder():
 )
 def test_pynvvideocodec_sample_nearest_keyframes(targets, keyframes, expected):
     assert _sample_nearest_keyframes(targets, keyframes, 40) == expected
+
+
+@pytest.mark.parametrize(
+    ("targets", "keyframes", "expected"),
+    [
+        ([0, 10, 20, 30], (1, 9, 21, 40), [1, 9, 21, 30]),
+        ([0, 10, 20, 30], (2, 12), [2, 12, 20, 30]),
+        ([0, 13, 26, 39], (0, 15, 30), [0, 15, 30, 39]),
+        ([2, 8, 14], (), [2, 8, 14]),
+        ([0, 20, 39], (0, 21, 30, 38), [0, 21, 38]),
+    ],
+    ids=["out-of-range", "too-few-still-snaps", "far", "none", "closest"],
+)
+def test_pynvvideocodec_sample_partial_keyframes(targets, keyframes, expected):
+    assert _sample_partial_keyframes(targets, keyframes, 40) == expected
 
 
 def test_pynvvideocodec_rejects_invalid_keyframe_sampling():

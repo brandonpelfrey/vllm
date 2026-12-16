@@ -942,7 +942,11 @@ vllm serve Qwen/Qwen3-VL-30B-A3B-Instruct \
 - `keyframe_sampling`: Unset by default, which keeps uniform sampling. Set it
   to `"nearest"` to replace each uniform frame position with the closest
   keyframe, keeping distinct frames in chronological order; if a video has too
-  few keyframes, it falls back to uniform positions for that video.
+  few keyframes, it falls back to uniform positions for that video. Set it to
+  `"nearest_partial"` to snap only the frame positions that have a keyframe
+  within half a sampling interval and keep the rest uniform, so long videos
+  with sparse keyframes still skip most GOP decoding. With codec-aware
+  resolution, a snapped keyframe is scored from the frames after it.
 
 ```bash
 # Example: explicitly use the recommended 2 hardware decoders

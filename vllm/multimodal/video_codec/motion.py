@@ -132,14 +132,26 @@ class GroupJob:
 
 
 def sample_windows(
-    indices: list[int], scan: PacketScan, window: int = WINDOW
+    indices: list[int],
+    scan: PacketScan,
+    window: int = WINDOW,
+    keyframe_lookahead_only: bool = False,
 ) -> list[Window]:
-    """The frames whose motion vectors score each sampled frame."""
+    """The frames whose motion vectors score each sampled frame.
+
+    An I-frame has no vectors, so a sampled keyframe also looks ahead. With
+    `keyframe_lookahead_only` (keyframe-aligned sampling) a sampled keyframe is
+    scored from itself and the frames after it only: the frames before it end
+    the previous GOP, and decoding them would walk that whole GOP."""
     keyframes = set(scan.keyframe_pts)
     out = []
     for i in indices:
-        frames = list(range(max(0, i - window + 1), i + 1))
-        if scan.pts[i] in keyframes:  # an I-frame has no vectors: look ahead
+        is_key = scan.pts[i] in keyframes
+        if is_key and keyframe_lookahead_only:
+            frames = [i]
+        else:
+            frames = list(range(max(0, i - window + 1), i + 1))
+        if is_key:
             frames += list(range(i + 1, min(scan.num_frames, i + window)))
         out.append(Window(i, tuple(frames)))
     return out

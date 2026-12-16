@@ -222,6 +222,19 @@ def test_nvdec_stats_score_like_exported_vectors():
     assert scores[1, 1, 1] > scores[1, 2, 2]  # the moving macroblock
 
 
+def test_keyframe_aligned_windows_stay_in_gop():
+    """With keyframe-aligned sampling a sampled keyframe is scored from itself
+    and the frames after it, never from the end of the previous GOP."""
+    from vllm.multimodal.video_codec.motion import frame_number_scan, sample_windows
+
+    scan = frame_number_scan("h264", 64, 48, 40, [0, 10, 20])
+    default = sample_windows([10, 15], scan)
+    aligned = sample_windows([10, 15], scan, keyframe_lookahead_only=True)
+    assert default[0].frames == (7, 8, 9, 10, 11, 12, 13)
+    assert aligned[0].frames == (10, 11, 12, 13)
+    assert default[1].frames == aligned[1].frames == (12, 13, 14, 15)
+
+
 def test_macroblock_unit_stats_equals_block_path():
     """The macroblock-grid scorer equals `unit_stats` of the block rows."""
     from vllm.multimodal.video_codec.motion import (

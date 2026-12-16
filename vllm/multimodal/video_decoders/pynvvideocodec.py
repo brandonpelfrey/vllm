@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import bisect
 import contextlib
 import io
 import threading
@@ -59,8 +60,10 @@ def decode_pynvvideocodec(
     max_width, max_height = validate_pynvvideocodec_max_dimensions(
         max_width, max_height
     )
-    if keyframe_sampling not in (None, "nearest"):
-        raise ValueError("keyframe_sampling must be None or 'nearest'")
+    if keyframe_sampling not in KEYFRAME_SAMPLING_MODES:
+        raise ValueError(
+            "keyframe_sampling must be None, 'nearest' or 'nearest_partial'"
+        )
     PyNvVideoCodecVideoBackendMixin._configure_decoder_slots(hw_decoders)
     return PyNvVideoCodecVideoBackendMixin.decode_frames_pynvvideocodec(
         loader_cls,
@@ -210,6 +213,46 @@ def _sample_nearest_keyframes(
         sampled.append(keyframes[final_index])
     sampled.reverse()
     return sampled
+
+
+def _sample_partial_keyframes(
+    uniform_indices: list[int],
+    key_frame_indices: tuple[int, ...],
+    total_frames: int,
+) -> list[int]:
+    """Snap each uniform sample index to its nearest keyframe when that
+    keyframe lies within half a sample interval; keep the others.
+
+    Unlike `_sample_nearest_keyframes` this never falls back wholesale: a video
+    with fewer keyframes than samples still has the samples that sit near a
+    keyframe decoded without walking a GOP. Each sample's snapping range is its
+    own half-interval, so the result stays distinct and chronological.
+    """
+    keyframes = sorted(
+        {index for index in key_frame_indices if 0 <= index < total_frames}
+    )
+    count = len(uniform_indices)
+    if count == 0 or not keyframes:
+        return uniform_indices
+    if count > 1:
+        half = (uniform_indices[-1] - uniform_indices[0]) / (count - 1) / 2
+    else:
+        half = total_frames / 2
+    sampled: list[int] = []
+    for target in uniform_indices:
+        pos = bisect.bisect_left(keyframes, target)
+        best = None
+        for cand in keyframes[max(pos - 1, 0) : pos + 1]:
+            if abs(cand - target) <= half and (
+                best is None or abs(cand - target) < abs(best - target)
+            ):
+                best = cand
+        previous = sampled[-1] if sampled else -1
+        sampled.append(best if best is not None and best > previous else target)
+    return sampled
+
+
+KEYFRAME_SAMPLING_MODES = (None, "nearest", "nearest_partial")
 
 
 def _pynvvideocodec_exception_types(nvc) -> tuple[type[Exception], ...]:
@@ -729,6 +772,7 @@ class PyNvVideoCodecVideoBackendMixin:
         max_width: int,
         max_height: int,
         gpu_source: PyNvVideoCodecSourceMetadata,
+        keyframe_aligned: bool = False,
     ) -> tuple[npt.NDArray, CodecMotion]:
         """Decode the sampled frames and read their motion from the same
         decode: NVDEC returns each frame's macroblock vectors with its pixels
@@ -745,7 +789,7 @@ class PyNvVideoCodecVideoBackendMixin:
             gpu_source.codec, width, height, total, gpu_source.key_frame_indices
         )
         idx = [min(max(int(i), 0), total - 1) for i in frame_idx]
-        windows = sample_windows(idx, scan)
+        windows = sample_windows(idx, scan, keyframe_lookahead_only=keyframe_aligned)
         need = sorted({j for w in windows for j in w.frames} | set(idx))
         rows: dict[int, list[int]] = {}
         for k, i in enumerate(idx):
@@ -901,7 +945,12 @@ class PyNvVideoCodecVideoBackendMixin:
             source=source, target=target, **kwargs
         )
         if keyframe_sampling is not None:
-            frame_idx = _sample_nearest_keyframes(
+            snap = (
+                _sample_partial_keyframes
+                if keyframe_sampling == "nearest_partial"
+                else _sample_nearest_keyframes
+            )
+            frame_idx = snap(
                 frame_idx,
                 gpu_source.key_frame_indices,
                 source.total_frames_num,
@@ -922,6 +971,7 @@ class PyNvVideoCodecVideoBackendMixin:
                         decoder_max_width,
                         decoder_max_height,
                         gpu_source,
+                        keyframe_aligned=keyframe_sampling is not None,
                     )
                 DECODED_MOTION.set(motion)
                 valid_frame_indices = frame_idx[: int(frames.shape[0])]
