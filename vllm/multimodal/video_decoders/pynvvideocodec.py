@@ -19,6 +19,7 @@ from vllm.multimodal.video_codec.motion import (
     DECODED_MOTION,
     GRID,
     MOTION_REQUESTED,
+    NVDEC_MB,
     NVDEC_MV_CODECS,
     CodecMotion,
     MacroblockStats,
@@ -284,13 +285,16 @@ _RAW_STATS_DTYPE = np.dtype(
 
 
 def _raw_macroblock_stats(frame) -> MacroblockStats | None:
-    raw = np.frombuffer(bytes(frame.getRawDecodeStats()), np.uint8)
-    if raw.size < _RAW_STATS_HEADER:
+    # The list spans the buffer allocated for the decoder's maximum size;
+    # convert only the header and this frame's payload.
+    buf = frame.getRawDecodeStats()
+    if len(buf) < _RAW_STATS_HEADER:
         return None
-    _, n, nbytes = raw[:12].view("<u4").tolist()
-    if nbytes != n * _RAW_STATS_DTYPE.itemsize or raw.size < _RAW_STATS_HEADER + nbytes:
+    _, n, nbytes = np.frombuffer(bytes(buf[:12]), "<u4").tolist()
+    if nbytes != n * _RAW_STATS_DTYPE.itemsize or len(buf) < _RAW_STATS_HEADER + nbytes:
         return None
-    rec = raw[_RAW_STATS_HEADER : _RAW_STATS_HEADER + nbytes].view(_RAW_STATS_DTYPE)
+    payload = bytes(buf[_RAW_STATS_HEADER : _RAW_STATS_HEADER + nbytes])
+    rec = np.frombuffer(payload, _RAW_STATS_DTYPE)
     return MacroblockStats(
         (rec["type"] >> 1) & 3, rec["mv0_x"], rec["mv0_y"], rec["mv1_x"], rec["mv1_y"]
     )
@@ -409,18 +413,34 @@ class PyNvVideoCodecDecoderSlot:
         max_width: int,
         max_height: int,
         decode_stats: bool = False,
+        exact_size: bool = False,
     ):
         """The slot's decoder pointed at `source`. With `decode_stats`, the
         decoder also returns NVDEC decode statistics (motion vectors) with
-        every frame; a decoder built without them is replaced."""
-        if self.decoder is not None and self.decode_stats != decode_stats:
+        every frame; a decoder built without them is replaced.
+
+        With `exact_size` the decoder is rebuilt unless its maximum size is
+        exactly `max_width` x `max_height`. Statistics decoders read frames at
+        the video's own size: PyNvVideoCodec sizes each frame's statistics
+        buffer for the decoder's maximum dimensions, and reading it costs time
+        in proportion (5x for a 720p video in a 2688 x 1920 decoder)."""
+        if self.decoder is not None and (
+            self.decode_stats != decode_stats
+            or (
+                exact_size
+                and (max_width, max_height) != (self.max_width, self.max_height)
+            )
+        ):
             self.reset()
         if self.decoder is None:
             self._construct(
                 source, nvc, device_index, max_width, max_height, decode_stats
             )
         elif self.source != source:
-            if max_width > self.max_width or max_height > self.max_height:
+            # A statistics decoder read only for metadata is reconfigured
+            # whatever its size; the motion decode then asks for `exact_size`.
+            grow = max_width > self.max_width or max_height > self.max_height
+            if grow and not (decode_stats and not exact_size):
                 self.reset()
                 self._construct(
                     source, nvc, device_index, max_width, max_height, decode_stats
@@ -801,13 +821,15 @@ class PyNvVideoCodecVideoBackendMixin:
         with cls._borrow_decoder_slot() as decoder_slot:
             stream = decoder_slot.stream
             with cls._torch_stream_context(stream):
+                # Sized to this video: see `get_decoder`.
                 decoder = decoder_slot.get_decoder(
                     data,
                     nvc,
                     device_index=cls._DEVICE_INDEX,
-                    max_width=max_width,
-                    max_height=max_height,
+                    max_width=min(max_width, -(-width // NVDEC_MB) * NVDEC_MB),
+                    max_height=min(max_height, -(-height // NVDEC_MB) * NVDEC_MB),
                     decode_stats=True,
+                    exact_size=True,
                 )
                 host_frames = None
                 for start in range(0, len(need), PYNVVIDEOCODEC_DECODE_BATCH_SIZE):
