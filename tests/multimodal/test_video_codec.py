@@ -260,3 +260,39 @@ def test_macroblock_unit_stats_equals_block_path():
         )
         assert a is not None and b is not None
         np.testing.assert_allclose(a, b, rtol=1e-12, atol=1e-9)
+
+
+def test_uniform_mode_is_plain_shrinking_at_the_same_budget():
+    """`uniform` reads no motion and gives every tubelet the base size, with
+    the left-over tokens spread over the video rather than front-loaded."""
+    from vllm.multimodal.video_codec import (
+        CodecResolutionConfig,
+        SizeOption,
+        attach_codec_motion,
+        codec_plan,
+        get_codec_motion,
+    )
+
+    options = [SizeOption(s, s, (s // 32) ** 2) for s in range(64, 512, 32)]
+    options.append(SizeOption(512, 512, 256))
+    config = CodecResolutionConfig.parse({"keep": 0.5, "uniform": True})
+    metadata = attach_codec_motion(b"", {"frames_indices": list(range(128))}, config)
+    codec = get_codec_motion(metadata)
+    assert codec is not None
+    motion, keep, keyframe_every = codec
+    assert keyframe_every == 0 and not motion.frame_scores.any()
+    plan = codec_plan(
+        motion.frame_scores,
+        motion.frames_indices,
+        motion.keyframes,
+        options,
+        keep,
+        tubelet=2,
+        keyframe_every=keyframe_every,
+    )
+    sides = [s.height for s in plan.sizes]
+    assert plan.facts["tokens"] <= plan.facts["budget"]
+    assert plan.facts["tokens"] > 0.99 * plan.facts["budget"]
+    assert max(sides) - min(sides) == 32 and not plan.keyframe_tubelets
+    larger = [g for g, s in enumerate(sides) if s == max(sides)]
+    assert larger[-1] - larger[0] > len(sides) // 2  # spread, not front-loaded

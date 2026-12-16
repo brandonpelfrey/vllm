@@ -14,7 +14,9 @@ Enable it with the video media I/O options, server-wide or per request::
 
     --media-io-kwargs '{"video": {"codec_resolution": {"keep": 0.5}}}'
 
-`keep` is the fraction of the model's default video tokens to keep. Formats
+`keep` is the fraction of the model's default video tokens to keep. With
+`"uniform": true` every tubelet gets the same size within the same budget and
+no motion is read: plain shrinking, the baseline to compare against. Formats
 whose decoder exports no motion vectors (e.g. H.265, VP9, AV1 in FFmpeg) keep
 their default sizes; nothing is re-encoded.
 """
@@ -24,10 +26,13 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
+import numpy as np
+
 from vllm.logger import init_logger
 
 from .motion import (
     DECODED_MOTION,
+    GRID,
     MV_CODECS,
     CodecMotion,
     default_workers,
@@ -47,6 +52,9 @@ class CodecResolutionConfig:
     workers: int = 0  # 0: default
     fast: bool = True  # skip the deblocking filter of the motion decode
     keyframe_every: int = 16
+    # Every tubelet at the same size within the same budget, without reading
+    # motion: the plain-shrinking baseline for codec-aware resolution.
+    uniform: bool = False
 
     def __post_init__(self) -> None:
         if not 0.0 < float(self.keep) <= 1.0:
@@ -71,7 +79,7 @@ class CodecResolutionConfig:
         if isinstance(value, dict):
             if not value.get("enabled", True):
                 return None
-            known = {"keep", "workers", "fast", "keyframe_every"}
+            known = {"keep", "workers", "fast", "keyframe_every", "uniform"}
             unknown = set(value) - known - {"enabled"}
             if unknown:
                 raise ValueError(
@@ -87,7 +95,14 @@ def attach_codec_motion(
     """Read the motion of the sampled frames and store it in `metadata`."""
     frames_indices = metadata.get("frames_indices")
     decoded = DECODED_MOTION.get()
-    if not frames_indices:
+    if frames_indices and config.uniform:
+        # No motion anywhere: the plan gives every tubelet the same size.
+        motion = CodecMotion(
+            "ok",
+            frames_indices=[int(i) for i in frames_indices],
+            frame_scores=np.zeros((len(frames_indices), *GRID), dtype=np.float32),
+        )
+    elif not frames_indices:
         motion = CodecMotion("error", reason="the loader returned no frames_indices")
     elif decoded is not None and (
         not decoded.ok or list(decoded.frames_indices) == list(frames_indices)
@@ -109,7 +124,7 @@ def attach_codec_motion(
         )
     info = motion.to_dict()
     info["keep"] = float(config.keep)
-    info["keyframe_every"] = int(config.keyframe_every)
+    info["keyframe_every"] = 0 if config.uniform else int(config.keyframe_every)
     metadata[CODEC_METADATA_KEY] = info
     return metadata
 

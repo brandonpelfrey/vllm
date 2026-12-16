@@ -134,6 +134,9 @@ def keyframe_tubelets(
     return sorted(chosen), info
 
 
+_GOLDEN = 0.6180339887498949
+
+
 def size_multipliers(scores: npt.NDArray) -> npt.NDArray:
     """Per-tubelet multipliers of the base scale, mean exactly 1. A video with
     no motion anywhere gets all ones."""
@@ -224,7 +227,9 @@ def codec_plan(
     assert best is not None
     total, base, choice = best
     before, bumped = total, 0
-    for g in sorted(rest, key=lambda g: -score[g]):  # left-over tokens
+    # Left-over tokens to the highest scores; equal scores (a still video, or
+    # the uniform baseline) are spread evenly over the video, not front-loaded.
+    for g in sorted(rest, key=lambda g: (-score[g], (g * _GOLDEN) % 1.0)):
         if choice[g] >= dense:
             continue
         cost = tokens[choice[g] + 1] - tokens[choice[g]]

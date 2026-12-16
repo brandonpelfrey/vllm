@@ -162,7 +162,9 @@ class VideoMediaIO(MediaIO[MediaWithBytes[tuple[DecodedFrames, dict[str, Any]]]]
         # oversized sample is rejected before its frames are allocated.
         frames_charge = None if budget is None else SampledFramesCharge(budget.charge)
         decoded_motion = DECODED_MOTION.set(None)
-        motion_requested = MOTION_REQUESTED.set(self.codec_config is not None)
+        motion_requested = MOTION_REQUESTED.set(
+            self.codec_config is not None and not self.codec_config.uniform
+        )
         try:
             with charging_sampled_frames(frames_charge):
                 video = self.video_loader.load_bytes(
