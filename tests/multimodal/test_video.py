@@ -389,6 +389,73 @@ def test_pynvvideocodec_backend_accounts_raw_decoded_frames(
 
 
 @pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA")
+def test_pynvvideocodec_keyframe_decode_failure_falls_back_to_uniform(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """A keyframe NVDEC cannot start at (e.g. an open-GOP I-frame) fails the
+    snapped decode; the video is then decoded at its uniform samples."""
+    decoded_indices = []
+
+    class FakeMetadata:
+        width = 10
+        height = 20
+        average_fps = 5.0
+        duration = 2.0
+
+    class FakeScanned:
+        key_frame_indices = [0, 4, 8]
+
+    class FakeDecoder:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __len__(self):
+            return 10
+
+        def get_stream_metadata(self):
+            return FakeMetadata()
+
+        def get_scanned_stream_metadata(self):
+            return FakeScanned()
+
+    class FakeNvc:
+        class OutputColorType:
+            RGB = "rgb"
+
+        SimpleDecoder = FakeDecoder
+
+    def fake_decode(cls, file_path, frame_idx, nvc, max_width, max_height):
+        decoded_indices.append(list(frame_idx))
+        if 4 in frame_idx:  # the keyframe NVDEC cannot start at
+            raise ValueError("Invalid or unsupported video file.")
+        return np.zeros((len(frame_idx), 20, 10, 3), dtype=np.uint8)
+
+    monkeypatch.setitem(sys.modules, "PyNvVideoCodec", FakeNvc)
+    monkeypatch.setattr(
+        "vllm.multimodal.gpu_ipc_memory.get_mm_gpu_ipc_pool", lambda: None
+    )
+    monkeypatch.setattr(
+        PyNvVideoCodecVideoBackendMixin,
+        "_decode_to_pinned_host",
+        classmethod(fake_decode),
+    )
+    monkeypatch.setattr(
+        PyNvVideoCodecVideoBackendMixin,
+        "_validate_decoder_caps",
+        classmethod(lambda cls, file_path, nvc, **kwargs: (8192, 8192)),
+    )
+
+    loader = VIDEO_LOADER_REGISTRY.load(PYNVVIDEOCODEC_VIDEO_BACKEND)
+    frames, metadata = loader.load_bytes(
+        b"fake video", num_frames=4, keyframe_sampling="nearest_partial"
+    )
+
+    assert decoded_indices == [[0, 4, 6, 8], [0, 3, 6, 9]]
+    assert frames.shape == (4, 20, 10, 3)
+    assert metadata["frames_indices"] == [0, 3, 6, 9]
+
+
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="Requires CUDA")
 def test_pynvvideocodec_codec_uses_dynamic_sampling_strategy(
     monkeypatch: pytest.MonkeyPatch,
 ):

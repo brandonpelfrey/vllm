@@ -966,6 +966,7 @@ class PyNvVideoCodecVideoBackendMixin:
         frame_idx = loader_cls.compute_frames_index_to_sample(
             source=source, target=target, **kwargs
         )
+        uniform_idx = frame_idx
         if keyframe_sampling is not None:
             snap = (
                 _sample_partial_keyframes
@@ -1006,24 +1007,32 @@ class PyNvVideoCodecVideoBackendMixin:
                     num_frames=source.total_frames_num,
                 )
             )
-        if pool is None or raw_frame_bytes == 0:
-            frames = cls._decode_to_pinned_host(
-                data,
-                frame_idx,
-                nvc,
-                decoder_max_width,
-                decoder_max_height,
-            )
-        else:
-            lease_bytes = raw_frame_bytes * _PYNVVC_LEASE_MULTIPLIER
-            with pool.acquire(lease_bytes):
-                frames = cls._decode_to_pinned_host(
-                    data,
-                    frame_idx,
-                    nvc,
-                    decoder_max_width,
-                    decoder_max_height,
+
+        def decode(indices: list[int]) -> npt.NDArray:
+            if pool is None or raw_frame_bytes == 0:
+                return cls._decode_to_pinned_host(
+                    data, indices, nvc, decoder_max_width, decoder_max_height
                 )
+            with pool.acquire(raw_frame_bytes * _PYNVVC_LEASE_MULTIPLIER):
+                return cls._decode_to_pinned_host(
+                    data, indices, nvc, decoder_max_width, decoder_max_height
+                )
+
+        try:
+            frames = decode(frame_idx)
+        except ValueError:
+            # Some streams flag keyframes that NVDEC cannot start decoding at
+            # (e.g. open-GOP I-frames whose following pictures reference
+            # earlier ones). Seeking straight to one fails, whereas the uniform
+            # samples are reached by decoding through from an earlier picture.
+            if frame_idx == uniform_idx:
+                raise
+            logger.debug(
+                "PyNvVideoCodec: decode from snapped keyframes failed; "
+                "retrying with uniform sampling."
+            )
+            frame_idx = uniform_idx
+            frames = decode(frame_idx)
 
         valid_frame_indices = frame_idx[: int(frames.shape[0])]
         return frames, source, frame_idx, valid_frame_indices
